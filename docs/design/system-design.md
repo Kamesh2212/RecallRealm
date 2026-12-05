@@ -275,11 +275,11 @@ Phase 1 is built in two steps. First the **core engine** as a library with a Pyt
 | Memory poisoning | Results labelled as data. Optional source-trust levels |
 | Rust slows iteration | Prototype ranking ideas in the Python harness first. Port to Rust once proven |
 
-## 16. Open questions still to decide
+## 16. Open questions
 
-1. **Target scale for the first release.** Proposed in #1: 1M chunks on a CPU-only laptop (16 GB RAM), with search p95 ≤ 100 ms without reranker. To be confirmed by the owner.
+1. **Target scale for the first release.** Decided in #1: 1M chunks on a CPU-only laptop (16 GB RAM), with search p95 ≤ 100 ms without reranker.
 2. Is multi-device sync in scope for the first release, or later? Proposed: later, using append-only log shipping. Crypto-shredding arrives with it (ADR-0012).
 3. Final embedding and reranker models: decided by benchmark on the dev split (#4, #17, #25).
 4. Exact token budgets for the wake-up tiers.
-5. **GPU.** Proposed in #1: CPU-only is the first-class target that every number is measured on; GPU (CUDA, DirectML, CoreML) is an optional speed-up for ingest and reranking, never required. To be confirmed by the owner.
+5. **GPU.** Decided in #1: CPU-only is the first-class target that every number is measured on; GPU (CUDA, DirectML, CoreML) is an optional speed-up for ingest and reranking, never required.
 6. Licence for the project.
