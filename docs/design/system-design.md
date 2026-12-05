@@ -82,17 +82,20 @@ New benchmark families the reference system does not cover (multi-hop, current-v
 
 | Layer | What it is | Text stored? |
 |---|---|---|
-| **Source** | An immutable transcript, file or document, plus its metadata and content hash | Yes, once, compressed (zstd) |
+| **Source** | An immutable transcript, file or document, plus its metadata and content hash | Yes, once, word for word, losslessly compressed (zstd) in small blocks |
 | **Span** | A message, paragraph or code block inside a source, addressed by byte offsets | No — offsets into the source |
 | **Chunk** | The retrieval unit: one or more adjacent spans, sized for the embedding model | No — a span range |
 | **Derived items** | Entities, mentions, facts, events, procedures, edges, context tags | Only short labels; every item links to spans |
+
+Source text is split into independent zstd blocks of about 4–16 KB, compressed with a dictionary trained on the user's data. Compression is lossless: decompressing returns the original bytes exactly, checked against `sha256`. Reading one chunk decompresses only the blocks it overlaps, never the whole source.
 
 Text is never duplicated. The keyword index uses SQLite FTS5 *external content*: it reads chunk text through a view over the sources instead of keeping its own copy. (The reference system stores each chunk's text twice.)
 
 ### 5.2 Core tables (sketch)
 
 ```
-source(id, kind, uri, content_zstd, sha256, author, created_at, recorded_at, namespace, deleted_at)
+source(id, kind, uri, sha256, author, created_at, recorded_at, namespace, deleted_at)
+source_block(source_id, seq, byte_start, byte_end, zstd_blob)  -- verbatim text, lossless, per-block encryption
 span(id, source_id, start, end, role, speaker, seq, event_time, line_start, line_end)
 chunk(id, source_id, span_first, span_last, token_count)
 vector(chunk_id, model_id, dim, f16_blob)                 -- source of truth for the ANN index
