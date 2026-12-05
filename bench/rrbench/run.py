@@ -2,8 +2,12 @@
 
     uv run rrbench --system rag-minilm --dataset longmemeval --limit 50
     uv run --extra mempalace rrbench --system mempalace --dataset locomo
+    uv run rrbench --system rag-minilm --dataset locomo --split test --release-gate
 
-Output: results/<dataset>-<granularity>/<system>-<timestamp>.jsonl (+ .summary.json)
+Runs use the dev split unless told otherwise. The test split (and "all", which
+contains it) runs only with --release-gate: tune on dev, report test once.
+
+Output: results/<dataset>-<granularity>/<system>-<split>-<timestamp>.jsonl (+ .summary.json)
 """
 
 from __future__ import annotations
@@ -20,12 +24,21 @@ from pathlib import Path
 
 import psutil
 
-from rrbench import metrics, sysinfo
+from rrbench import metrics, splits, sysinfo
 from rrbench.datasets import DATASETS
 from rrbench.registry import make_system
 
 RESULTS = Path(__file__).resolve().parent.parent / "results"
-PRIMARY = {"longmemeval": "recall_any@5", "locomo": "recall_frac@10"}
+PRIMARY = {
+    "longmemeval": "recall_any@5",
+    "longmemeval-m": "recall_any@5",
+    "locomo": "recall_frac@10",
+}
+
+
+def ranking_metric(primary: str) -> str:
+    """The R@1 that goes with a primary metric (same recall definition, k = 1)."""
+    return primary.split("@")[0] + "@1"
 
 
 def _dir_size(path: Path) -> int:
@@ -49,19 +62,27 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--skip", type=int, default=0)
     ap.add_argument("--ks", default="1,3,5,10,20")
     ap.add_argument("--tag", default="", help="label appended to the output file name")
+    ap.add_argument("--split", default="dev", choices=["dev", "test", "all"],
+                    help="question split (default dev); test and all need --release-gate")
+    ap.add_argument("--release-gate", action="store_true",
+                    help="allow the held-out test split; use only for release-gate runs")
     args = ap.parse_args(argv)
+    if args.split != "dev" and not args.release_gate:
+        ap.error(f"--split {args.split} includes held-out test questions; "
+                 "tune on dev, and pass --release-gate only for a release-gate run")
 
-    ks = [int(x) for x in args.ks.split(",")]
+    ks = sorted({1, *(int(x) for x in args.ks.split(","))})  # R@1 is always reported
     kmax = max(ks)
     system = make_system(args.system)
     loader = DATASETS[args.dataset]
-    instances = loader(granularity=args.granularity, limit=args.limit, skip=args.skip)
+    ids = splits.ids_for(args.dataset, args.split)
+    instances = loader(granularity=args.granularity, limit=args.limit, skip=args.skip, ids=ids)
 
     out_dir = RESULTS / f"{args.dataset}-{args.granularity}"
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safe = re.sub(r"[^\w.=-]+", "_", system.name)
-    out_path = out_dir / f"{safe}{('-' + args.tag) if args.tag else ''}-{stamp}.jsonl"
+    out_path = out_dir / f"{safe}{('-' + args.tag) if args.tag else ''}-{args.split}-{stamp}.jsonl"
 
     proc = psutil.Process(os.getpid())
     rss_peak = proc.memory_info().rss
@@ -104,10 +125,14 @@ def main(argv: list[str] | None = None) -> None:
         system=system.config(),
         dataset=args.dataset,
         granularity=args.granularity,
+        split=args.split,
         instances=n_inst if per_query else 0,
         queries=len(per_query),
         primary_metric=PRIMARY[args.dataset],
         primary=summary["overall"].get(PRIMARY[args.dataset]),
+        r1_metric=ranking_metric(PRIMARY[args.dataset]),
+        r1=summary["overall"].get(ranking_metric(PRIMARY[args.dataset])),
+        mrr=summary["overall"].get("mrr"),
         perf={
             "wall_s": round(time.perf_counter() - t_start, 2),
             "ingest_s": round(ingest_secs, 2),
@@ -141,12 +166,13 @@ def summarize(rows: list[dict], ks: list[int]) -> dict:
 
 def print_summary(s: dict, ks: list[int]) -> None:
     o = s["overall"]
-    print(f"\n== {s['system']['name']} on {s['dataset']} ({s['granularity']}), "
+    print(f"\n== {s['system']['name']} on {s['dataset']} ({s['granularity']}, {s['split']} split), "
           f"{s['queries']} queries ==")
     for k in ks:
         print(f"  @{k:<3} any={o[f'recall_any@{k}']:.3f}  frac={o[f'recall_frac@{k}']:.3f}  "
               f"all={o[f'recall_all@{k}']:.3f}  ndcg={o[f'ndcg@{k}']:.3f}")
-    print(f"  mrr={o['mrr']:.3f}   PRIMARY {s['primary_metric']} = {s['primary']:.4f}")
+    print(f"  PRIMARY {s['primary_metric']} = {s['primary']:.4f}   "
+          f"{s['r1_metric']} = {s['r1']:.4f}   MRR = {s['mrr']:.4f}")
     p = s["perf"]
     print(f"  query p50/p95/p99 = {p['query_ms_p50']}/{p['query_ms_p95']}/{p['query_ms_p99']} ms;"
           f" ingest {p['ingest_docs_per_s']} docs/s; peak RSS {p['rss_peak_mb']} MB;"
