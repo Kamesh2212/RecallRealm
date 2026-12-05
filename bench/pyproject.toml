@@ -1,0 +1,40 @@
+[project]
+name = "rrbench"
+version = "0.1.0"
+description = "RecallRealm benchmark harness: runs every memory system on the same data, machine and metrics"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy>=1.26",
+    "fastembed>=0.9",
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+# Each competitor lives in its own extra so their dependency trees never mix.
+mempalace = ["mempalace==3.12.0"]
+mem0 = [
+    "mem0ai[nlp]>=2.2",
+    "ollama>=0.4",
+    "qdrant-client>=1.9",
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+]
+graphiti = ["graphiti-core[relate]>=0.32"]
+
+[project.scripts]
+rrbench = "rrbench.run:main"
+rrbench-compare = "rrbench.compare:main"
+
+[tool.uv]
+conflicts = [
+    [{ extra = "mempalace" }, { extra = "mem0" }, { extra = "graphiti" }],
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 100
+
+[tool.hatch.metadata]
+allow-direct-references = true

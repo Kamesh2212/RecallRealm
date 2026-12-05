@@ -1,0 +1,157 @@
+"""Run one memory system on one benchmark and write per-query results + a summary.
+
+    uv run rrbench --system rag-minilm --dataset longmemeval --limit 50
+    uv run --extra mempalace rrbench --system mempalace --dataset locomo
+
+Output: results/<dataset>-<granularity>/<system>-<timestamp>.jsonl (+ .summary.json)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+from collections import defaultdict
+from pathlib import Path
+
+import psutil
+
+from rrbench import metrics, sysinfo
+from rrbench.datasets import DATASETS
+from rrbench.registry import make_system
+
+RESULTS = Path(__file__).resolve().parent.parent / "results"
+PRIMARY = {"longmemeval": "recall_any@5", "locomo": "recall_frac@10"}
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    for p in path.rglob("*"):
+        try:
+            if p.is_file():
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("--system", required=True)
+    ap.add_argument("--dataset", required=True, choices=sorted(DATASETS))
+    ap.add_argument("--granularity", default="session",
+                    help="longmemeval: session|turn   locomo: session|dialog")
+    ap.add_argument("--limit", type=int, default=0, help="number of instances (0 = all)")
+    ap.add_argument("--skip", type=int, default=0)
+    ap.add_argument("--ks", default="1,3,5,10,20")
+    ap.add_argument("--tag", default="", help="label appended to the output file name")
+    args = ap.parse_args(argv)
+
+    ks = [int(x) for x in args.ks.split(",")]
+    kmax = max(ks)
+    system = make_system(args.system)
+    loader = DATASETS[args.dataset]
+    instances = loader(granularity=args.granularity, limit=args.limit, skip=args.skip)
+
+    out_dir = RESULTS / f"{args.dataset}-{args.granularity}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    safe = re.sub(r"[^\w.=-]+", "_", system.name)
+    out_path = out_dir / f"{safe}{('-' + args.tag) if args.tag else ''}-{stamp}.jsonl"
+
+    proc = psutil.Process(os.getpid())
+    rss_peak = proc.memory_info().rss
+    ingest_secs, ingest_docs, query_ms, disk_bytes = 0.0, 0, [], []
+    per_query: list[dict] = []
+    t_start = time.perf_counter()
+
+    with out_path.open("w", encoding="utf-8") as f:
+        for n_inst, inst in enumerate(instances, 1):
+            work = Path(tempfile.mkdtemp(prefix="rrbench_"))
+            try:
+                system.open(work)
+                t0 = time.perf_counter()
+                system.ingest(inst.docs)
+                ingest_secs += time.perf_counter() - t0
+                ingest_docs += len(inst.docs)
+                disk_bytes.append(_dir_size(work))
+                unit_of = {d.id: d.unit for d in inst.docs}
+                for q in inst.queries:
+                    t0 = time.perf_counter()
+                    ranked = system.search(q.text, kmax, q.time)
+                    query_ms.append((time.perf_counter() - t0) * 1000)
+                    units = [unit_of.get(r, r) for r in ranked]
+                    s = metrics.score(units, q.gold, ks)
+                    rec = {"instance": inst.id, "qid": q.id, "category": q.category,
+                           "gold": sorted(q.gold), "ranked": metrics.dedup_units(units)[:kmax],
+                           "latency_ms": round(query_ms[-1], 3), **s}
+                    per_query.append(rec)
+                    f.write(json.dumps(rec) + "\n")
+                rss_peak = max(rss_peak, proc.memory_info().rss)
+            finally:
+                system.close()
+                shutil.rmtree(work, ignore_errors=True)
+            done = per_query and sum(r[PRIMARY[args.dataset]] for r in per_query) / len(per_query)
+            print(f"[{n_inst}] {inst.id}: {len(inst.docs)} docs, {len(inst.queries)} q, "
+                  f"running {PRIMARY[args.dataset]}={done:.3f}", flush=True)
+
+    summary = summarize(per_query, ks)
+    summary.update(
+        system=system.config(),
+        dataset=args.dataset,
+        granularity=args.granularity,
+        instances=n_inst if per_query else 0,
+        queries=len(per_query),
+        primary_metric=PRIMARY[args.dataset],
+        primary=summary["overall"].get(PRIMARY[args.dataset]),
+        perf={
+            "wall_s": round(time.perf_counter() - t_start, 2),
+            "ingest_s": round(ingest_secs, 2),
+            "ingest_docs_per_s": round(ingest_docs / ingest_secs, 1) if ingest_secs else None,
+            "query_ms_p50": round(metrics.percentile(query_ms, 50), 2),
+            "query_ms_p95": round(metrics.percentile(query_ms, 95), 2),
+            "query_ms_p99": round(metrics.percentile(query_ms, 99), 2),
+            "rss_peak_mb": round(rss_peak / 2**20, 1),
+            "store_bytes_median": sorted(disk_bytes)[len(disk_bytes) // 2] if disk_bytes else 0,
+        },
+        cost=vars(system.cost),
+        local_only=system.local_only,
+        machine=sysinfo.describe(),
+        args=vars(args),
+    )
+    out_path.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2))
+    print_summary(summary, ks)
+    print(f"\nper-query: {out_path}")
+
+
+def summarize(rows: list[dict], ks: list[int]) -> dict:
+    keys = [k for k in rows[0] if "@" in k or k == "mrr"] if rows else []
+    overall = {k: round(sum(r[k] for r in rows) / len(rows), 4) for k in keys}
+    by_cat: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        by_cat[r["category"]].append(r)
+    cats = {c: {"n": len(v), **{k: round(sum(r[k] for r in v) / len(v), 4) for k in keys}}
+            for c, v in sorted(by_cat.items())}
+    return {"overall": overall, "by_category": cats}
+
+
+def print_summary(s: dict, ks: list[int]) -> None:
+    o = s["overall"]
+    print(f"\n== {s['system']['name']} on {s['dataset']} ({s['granularity']}), "
+          f"{s['queries']} queries ==")
+    for k in ks:
+        print(f"  @{k:<3} any={o[f'recall_any@{k}']:.3f}  frac={o[f'recall_frac@{k}']:.3f}  "
+              f"all={o[f'recall_all@{k}']:.3f}  ndcg={o[f'ndcg@{k}']:.3f}")
+    print(f"  mrr={o['mrr']:.3f}   PRIMARY {s['primary_metric']} = {s['primary']:.4f}")
+    p = s["perf"]
+    print(f"  query p50/p95/p99 = {p['query_ms_p50']}/{p['query_ms_p95']}/{p['query_ms_p99']} ms;"
+          f" ingest {p['ingest_docs_per_s']} docs/s; peak RSS {p['rss_peak_mb']} MB;"
+          f" store {p['store_bytes_median'] / 1024:.0f} KB/instance")
+
+
+if __name__ == "__main__":
+    main()
