@@ -1,7 +1,7 @@
 # RecallRealm — System Design
 
 **Status:** Draft for discussion · **Builds on:** the initial project report ("Hybrid Cognitive Memory System — Project Requirements, Design Principles, Architecture and Technical Decisions")
-**Reference system:** MemPalace v3.12.0 — the baseline RecallRealm must beat. It is named here only for comparison.
+**Competitors:** every comparable AI memory system (listed in [the scorecard](../benchmarks/scorecard.md)). MemPalace v3.12.0 is the first one measured and the one this design is compared against in detail, because its internals are well understood.
 
 This design keeps the project report's concepts and adds what the report was missing: measurable targets, a concrete data model, retrieval algorithms, an operations model, security, and a tech stack. The reasoning behind each change is in [../review/project-report-review.md](../review/project-report-review.md). Individual decisions are recorded as ADRs in [../adr/](../adr/).
 
@@ -9,7 +9,7 @@ This design keeps the project report's concepts and adds what the report was mis
 
 ## 1. Goal
 
-Build a local-first memory system for people and AI agents that **beats the reference system on every measurable axis**: retrieval quality, latency, throughput, storage, memory footprint, and capability. It must keep the reference system's strengths:
+Build a local-first memory system for people and AI agents that **outperforms every comparable AI memory system on every measurable axis**: retrieval quality, answer quality, latency, throughput, storage, memory footprint, cost, and capability. It must keep the strengths of the best local systems:
 
 - original text is stored word for word and is always the evidence;
 - it runs on the user's machine with zero external API calls by default;
@@ -36,9 +36,9 @@ RecallRealm serves four uses, all from one store:
 
 ## 3. Targets
 
-Every number is measured on the same machine, the same corpus and the same harness as the reference system. Full scorecard and method: [../benchmarks/scorecard.md](../benchmarks/scorecard.md).
+Every number is measured on the same machine, the same corpus and the same harness for RecallRealm and every competitor. The table shows MemPalace, the first competitor measured; the scorecard holds the full competitor list. Full scorecard and method: [../benchmarks/scorecard.md](../benchmarks/scorecard.md).
 
-| Measure | Reference system (published) | Target |
+| Measure | MemPalace (published) | Target |
 |---|---|---|
 | LongMemEval R@5, no API calls | 96.6% | higher |
 | LoCoMo R@10, no rerank | 88.9% | higher |
@@ -51,7 +51,7 @@ Every number is measured on the same machine, the same corpus and the same harne
 | Idle RAM | to measure | lower |
 | Ingest throughput (CPU-only) | to measure | higher |
 
-New benchmark families the reference system does not cover (multi-hop, current-vs-past state, abstention, contradiction, context leakage) get a baseline first, and then must improve release over release.
+New benchmark families that no competitor publishes (multi-hop, current-vs-past state, abstention, contradiction, context leakage) get a baseline first, and then must improve release over release.
 
 ## 4. Architecture overview
 
@@ -72,7 +72,7 @@ New benchmark families the reference system does not cover (multi-hop, current-v
    context, jobs, FTS5
 ```
 
-- **One process writes.** All writes go through the daemon. Readers can open the database read-only. This removes the lock and index-divergence problems the reference system has.
+- **One process writes.** All writes go through the daemon. Readers can open the database read-only. This removes the lock and index-divergence problems seen in MemPalace.
 - **One file is the truth.** `memory.db` holds all canonical data and all small derived data. The vector index is a separate file that can always be rebuilt from vectors stored in `memory.db`.
 - **Clients are thin.** A hook call is a small native binary that sends one IPC message and exits.
 
@@ -89,7 +89,7 @@ New benchmark families the reference system does not cover (multi-hop, current-v
 
 Source text is split into independent zstd blocks of about 4–16 KB, compressed with a dictionary trained on the user's data. Compression is lossless: decompressing returns the original bytes exactly, checked against `sha256`. Reading one chunk decompresses only the blocks it overlaps, never the whole source.
 
-Text is never duplicated. The keyword index uses SQLite FTS5 *external content*: it reads chunk text through a view over the sources instead of keeping its own copy. (The reference system stores each chunk's text twice.)
+Text is never duplicated. The keyword index uses SQLite FTS5 *external content*: it reads chunk text through a view over the sources instead of keeping its own copy. (MemPalace stores each chunk's text twice.)
 
 ### 5.2 Core tables (sketch)
 
@@ -163,7 +163,7 @@ A rule set plus a small local classifier reads the query and decides:
 - **time constraints** ("last Tuesday", "current", "in March");
 - **context** (active project, task).
 
-There is no LLM call in routing. If the classifier is unsure, it falls back to the default path: vector + BM25 + RRF + rerank. That path alone must already beat the reference system.
+There is no LLM call in routing. If the classifier is unsure, it falls back to the default path: vector + BM25 + RRF + rerank. That path alone must already beat every competitor's retrieval.
 
 ### 8.2 Stages
 
@@ -211,11 +211,11 @@ A procedure stores its steps, preconditions, the episodes it came from, and outc
 
 ## 12. Interfaces and compatibility
 
-- **MCP server** exposing a tool set that is a superset of the reference system's common tools, so existing agent prompts keep working.
+- **MCP server** exposing a tool set that is a superset of the common tools in MemPalace and Mem0-style memory servers, so existing agent prompts keep working.
 - **CLI** for ingest, search, explain, export, rebuild, doctor.
 - **Python SDK** (PyO3) for integrations and the benchmark harness.
 - **Hooks** as small native binaries for Claude Code, Codex, Gemini and others.
-- **Importer:** one command imports a reference-system palace — drawers, wings, rooms, knowledge-graph facts, hallways and tunnels — and keeps drawer IDs as aliases.
+- **Importer:** one command imports a MemPalace palace — drawers, wings, rooms, knowledge-graph facts, hallways and tunnels — and keeps drawer IDs as aliases. Importers for other systems' exports (Mem0, Zep, Letta) follow.
 - **Export** to JSONL and Markdown at any time. The user owns the data.
 
 ## 13. Tech stack
@@ -242,8 +242,8 @@ Summary (rationale in the ADRs):
 
 | Phase | Work | Exit criterion |
 |---|---|---|
-| **0 — Harness and baseline** | Benchmark harness. Reference system measured on the same machine. Corpora for LongMemEval, LoCoMo, ConvoMem, MemBench, plus new multi-hop, time, abstention and context-leakage sets | Reproducible baseline scorecard |
-| **1 — Core store and default retrieval** | Daemon, schema, write path, L1 indexing, vector + BM25 + RRF + reranker, packing, MCP/CLI, importer | Beats the reference system on all four public benchmarks and on latency, storage and RAM |
+| **0 — Harness and baseline** | Benchmark harness with adapters for every competitor. Competitors measured on the same machine. Corpora for LongMemEval, LoCoMo, ConvoMem, MemBench, plus new multi-hop, time, abstention and context-leakage sets | Reproducible baseline scorecard |
+| **1 — Core store and default retrieval** | Daemon, schema, write path, L1 indexing, vector + BM25 + RRF + reranker, packing, MCP/CLI, importer | Beats every competitor on retrieval and answer quality on the public benchmarks, and on latency, storage and RAM |
 | **2 — Entities, graph, time** | Entity resolution, typed edges with provenance, three-time model, supersession | Current-vs-past and contradiction benchmarks above baseline |
 | **3 — Episodes and procedures** | L2 enrichment, decision and event records, procedure records with outcomes | Episode and "what changed" questions answerable with evidence |
 | **4 — Association** | PPR-push activation, routing for association and multi-hop queries | Multi-hop benchmark above baseline at fixed latency budget |

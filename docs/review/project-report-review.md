@@ -11,18 +11,18 @@ The report is strong on concepts:
 - separate event, recorded and valid times;
 - enrichment only where it pays off.
 
-As an engineering plan for a system that must beat the reference system (MemPalace) on every axis, it has gaps in five areas.
+As an engineering plan for a system that must beat every comparable AI memory system on every axis, it has gaps in five areas.
 
 ## A. The goal is not measurable
 
-1. **No targets or baseline.** "Better in all aspects" needs fixed numbers measured on the same hardware. The reference system publishes:
+1. **No targets or baseline.** "Better in all aspects" needs fixed numbers measured on the same hardware. MemPalace publishes:
    - LongMemEval R@5: 96.6%, with no API calls
    - LoCoMo R@10: 88.9%
    - ConvoMem average recall: 92.9%
    - MemBench R@5: 80.3%
 
    It also enforces a 500 ms hook budget and a 100 ms wake-up budget. The report lists metrics (§14.3) but sets no targets. → Design §3 and [the scorecard](../benchmarks/scorecard.md).
-2. **The reference system is under-described.** The report's description is a simplified summary. The reference system also has:
+2. **MemPalace is under-described.** The report's description is a simplified summary. MemPalace also has:
    - several storage backends, plus an exact-match search written in Rust;
    - hallways that already carry strength, stability and last-activation fields;
    - atomic fact supersession;
@@ -42,7 +42,7 @@ As an engineering plan for a system that must beat the reference system (MemPala
 
 ## B. Retrieval quality: the biggest wins are not in the report
 
-4. **No reranker.** A local cross-encoder over the top 30–50 candidates is usually the cheapest large quality gain. The reference system's best published numbers use no reranker by default. → ADR-0006.
+4. **No reranker.** A local cross-encoder over the top 30–50 candidates is usually the cheapest large quality gain. MemPalace's best published numbers use no reranker by default. → ADR-0006.
 5. **The seven-signal weighted sum is fragile.** Seven uncalibrated scores with weights per query type mean many hand-tuned parameters. Replace it with:
    - Reciprocal Rank Fusion for merging candidate lists;
    - a reranker for final order;
@@ -54,7 +54,7 @@ As an engineering plan for a system that must beat the reference system (MemPala
 
 ## C. Data model gaps
 
-9. **Granularity is left open, but everything depends on it.** Proposal: immutable Source → Span (byte offsets) → Chunk (span range) → derived items. Text is stored once. The keyword index reads it through FTS5 external content. The reference system stores each chunk's text twice. → ADR-0009.
+9. **Granularity is left open, but everything depends on it.** Proposal: immutable Source → Span (byte offsets) → Chunk (span range) → derived items. Text is stored once. The keyword index reads it through FTS5 external content. MemPalace stores each chunk's text twice. → ADR-0009.
 10. **Entity resolution has no method.** It needs:
     - candidate grouping;
     - string, embedding and context similarity;
@@ -66,7 +66,7 @@ As an engineering plan for a system that must beat the reference system (MemPala
 
 ## D. Engineering and operations gaps
 
-14. **No concurrent-writer model.** Many agents writing at once is normal. The reference system's lock files and "index diverged" fallback come from this. Proposal: a single-writer daemon, thin clients over IPC, an outbox job queue in the same database. → ADR-0008.
+14. **No concurrent-writer model.** Many agents writing at once is normal. MemPalace's lock files and "index diverged" fallback come from this. Proposal: a single-writer daemon, thin clients over IPC, an outbox job queue in the same database. → ADR-0008.
 15. **No index versioning.** Each vector records the model that made it. Changing models re-embeds in the background with no downtime. → ADR-0005.
 16. **Security is only an open question.** These are requirements:
     - secret redaction at ingest;
@@ -75,7 +75,7 @@ As an engineering plan for a system that must beat the reference system (MemPala
     - optional encryption at rest;
     - namespaces. → ADR-0012.
 17. **Content types are missing:** code (syntax-aware splitting), PDFs, images. → Design §6.
-18. **No adoption path.** Users need a one-command importer for reference-system palaces and a compatible MCP tool set. → Design §12.
+18. **No adoption path.** Users need a one-command importer for MemPalace palaces and a compatible MCP tool set. → Design §12.
 19. **No explainability.** Every result needs a ranking trace and the cost of the query. → Design §8.2.
 
 ## E. Smaller points

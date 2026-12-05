@@ -3,7 +3,7 @@
 **Status:** Proposed
 
 ## Context
-Several agents, hooks and MCP clients write at the same time. In the reference system this causes lock files, a vector index that drifts from metadata, and BM25-only fallbacks.
+Several agents, hooks and MCP clients write at the same time. In MemPalace this causes lock files, a vector index that drifts from metadata, and BM25-only fallbacks.
 
 ## Decision
 - One long-running **daemon** per store owns all writes.

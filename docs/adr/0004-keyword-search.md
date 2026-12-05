@@ -3,7 +3,7 @@
 **Status:** Proposed
 
 ## Context
-BM25 is essential for names, identifiers, code symbols and rare terms. The reference system stores each chunk's text twice: once as the document, once in the full-text content table.
+BM25 is essential for names, identifiers, code symbols and rare terms. MemPalace stores each chunk's text twice: once as the document, once in the full-text content table.
 
 ## Decision
 - Use **SQLite FTS5 with `content=` (external content)**, reading chunk text through a view over sources and spans. Text is stored once.

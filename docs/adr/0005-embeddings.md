@@ -3,7 +3,7 @@
 **Status:** Proposed — model choice made in phase 1
 
 ## Context
-The reference system defaults to all-MiniLM-L6-v2 (384 dimensions, English-trained). Newer small models are stronger and multilingual. Changing models later must not require downtime.
+MemPalace defaults to all-MiniLM-L6-v2 (384 dimensions, English-trained). Newer small models are stronger and multilingual. Changing models later must not require downtime.
 
 ## Decision
 - Run embedding models through **ONNX Runtime** (Rust `ort` crate, or fastembed-rs). CPU by default; CUDA, DirectML and CoreML optional.

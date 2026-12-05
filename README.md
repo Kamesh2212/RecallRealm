@@ -6,7 +6,7 @@ A local-first memory system for people and AI agents. It combines semantic, epis
 
 ## Goal
 
-Beat the current reference system (MemPalace) on every measurable axis:
+Outperform every comparable memory system for AI (MemPalace, Mem0, Zep/Graphiti, Letta, Cognee, LangMem, Supermemory, MemOS and others) on every measurable axis:
 
 - retrieval quality;
 - latency and throughput;
@@ -21,7 +21,7 @@ It must stay lightweight, run locally, and make zero external API calls by defau
 |---|---|
 | [docs/design/system-design.md](docs/design/system-design.md) | The current design: architecture, data model, write and read paths, enrichment, retention, security, interfaces, tech stack, roadmap |
 | [docs/review/project-report-review.md](docs/review/project-report-review.md) | Gaps found in the initial project report, and where the design addresses each one |
-| [docs/benchmarks/scorecard.md](docs/benchmarks/scorecard.md) | Targets and method for comparing against the reference system |
+| [docs/benchmarks/scorecard.md](docs/benchmarks/scorecard.md) | Targets, competitor list and method for comparing against every comparable system |
 | [docs/adr/](docs/adr/) | Architecture decision records, one per major decision |
 
 ## Architecture decisions

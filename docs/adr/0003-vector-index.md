@@ -3,7 +3,7 @@
 **Status:** Proposed — final choice confirmed by phase-1 benchmarks
 
 ## Context
-Approximate nearest-neighbour search is the hottest part of retrieval. The reference system's HNSW index can drift from its SQLite metadata and must then fall back to BM25. Vectors also dominate disk and RAM.
+Approximate nearest-neighbour search is the hottest part of retrieval. MemPalace's HNSW index can drift from its SQLite metadata and must then fall back to BM25. Vectors also dominate disk and RAM.
 
 ## Decision
 - **Source of truth:** f16 vectors stored in SQLite (`vector` table), tagged with the model that made them.

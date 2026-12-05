@@ -3,7 +3,7 @@
 **Status:** Proposed
 
 ## Context
-The project report proposed `S = w₁V + w₂B + w₃G + w₄A + w₅T + w₆C + w₇R` with weights per query type. The seven signals have different scales, and tuning about 7 × (number of query types) weights by hand is fragile. The reference system's default path uses no reranker.
+The project report proposed `S = w₁V + w₂B + w₃G + w₄A + w₅T + w₆C + w₇R` with weights per query type. The seven signals have different scales, and tuning about 7 × (number of query types) weights by hand is fragile. MemPalace's default path uses no reranker.
 
 ## Decision
 1. **Fuse candidate lists** (vector, BM25, entity/graph, time window) with **Reciprocal Rank Fusion**: `score = Σ 1 / (k + rankᵢ)`, k ≈ 60. It needs no score calibration.
