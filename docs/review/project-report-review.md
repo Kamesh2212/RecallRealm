@@ -86,3 +86,26 @@ As an engineering plan for a system that must beat every comparable AI memory sy
   - a JSON-schema-constrained local LLM at L2, only for chunks a cheap classifier selects.
 - **Contradiction detection** runs a small natural-language-inference model, only on facts with the same subject and relationship type.
 - **No tech stack.** Added in design §13 and the ADRs.
+
+## F. Review of the design before approval (issue #1)
+
+A second review, of the design itself, changed these decisions. Points 9 and 16 above describe the first draft; the ADRs hold the current decisions.
+
+| Finding | Change | ADR |
+|---|---|---|
+| Spans were byte offsets into raw files, but JSON transcripts store message text escaped | Sources are normalised text; "verbatim" means each message's exact content; raw file optional | 0009 |
+| Re-ingesting a growing transcript would store it again each turn | Sources are append-only logs; rewrites become linked versions | 0009 |
+| Content-hash IDs collided across namespaces | IDs include the namespace | 0009, 0012 |
+| External-content FTS5 needs the original text to delete a row | Contentless FTS5 with `contentless_delete=1` | 0004 |
+| A dictionary trained on user data keeps fragments after deletion | Dictionary choice measured; deleted text must not survive in it | 0002 |
+| Vectors stored twice (f16 in SQLite and in the index) | One copy by default, in the index; f16 copy optional | 0003 |
+| Filters after the vector search drop results for small namespaces | Filters applied during search; exact search for selective filters | 0003, 0006 |
+| No way to detect a stale vector index | High-water mark in index and SQLite; catch up instead of rebuild | 0003 |
+| The daemon was justified by writes; its idle RAM was not counted | Justified by warm models; lazy load and idle unload; RAM measured both ways | 0008 |
+| Embedded engine and daemon could both write | Exclusive lock file decides the mode | 0008 |
+| Per-source keys add read cost but do not protect data at rest (FTS tokens and vectors stay readable) | Deletion via `secure_delete` and removing derived rows; crypto-shredding deferred to backups/sync | 0012 |
+| Equal-weight BM25 fusion hurt LoCoMo (−6.2 pts R@10) | Weighted RRF, weights tuned on the dev split | 0006 |
+| Tuning and reporting on the same questions | Fixed dev/test split; test split only at release gates | scorecard |
+| LongMemEval-S is too easy to separate systems | Add LongMemEval-M; report R@1 and MRR | scorecard |
+| Packing choices need answer quality, not recall | Small answer track on the dev split | scorecard |
+| No plan for schema upgrades | Forward-only migrations with automatic backup, `doctor` | 0002 |

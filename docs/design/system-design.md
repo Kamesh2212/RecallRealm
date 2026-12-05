@@ -1,6 +1,6 @@
 # RecallRealm — System Design
 
-**Status:** Draft for discussion · **Builds on:** the initial project report ("Hybrid Cognitive Memory System — Project Requirements, Design Principles, Architecture and Technical Decisions")
+**Status:** Approved for the core engine (issue #1) · **Builds on:** the initial project report ("Hybrid Cognitive Memory System — Project Requirements, Design Principles, Architecture and Technical Decisions")
 **Competitors:** every comparable AI memory system (listed in [the scorecard](../benchmarks/scorecard.md)). MemPalace v3.12.0 is the first one measured and the one this design is compared against in detail, because its internals are well understood.
 
 This design keeps the project report's concepts and adds what the report was missing: measurable targets, a concrete data model, retrieval algorithms, an operations model, security, and a tech stack. The reasoning behind each change is in [../review/project-report-review.md](../review/project-report-review.md). Individual decisions are recorded as ADRs in [../adr/](../adr/).
@@ -67,14 +67,15 @@ New benchmark families that no competitor publishes (multi-hop, current-vs-past 
  └──────────────────────────────────────────────────────────────────────────────────┘
           │                         │                              │
    memory.db (SQLite, WAL)    vectors.usearch (mmap)          models/ (ONNX, GGUF via
-   sources, spans, entities,  rebuildable from f16 vectors     local runtime)
-   edges, events, facts,      stored in memory.db
-   context, jobs, FTS5
+   sources, spans, entities,  the only vector copy by default; local runtime; loaded
+   edges, events, facts,      rebuilt by re-embedding text,   on first use, unloaded
+   context, jobs, FTS5        caught up by high-water mark    when idle)
 ```
 
-- **One process writes.** All writes go through the daemon. Readers can open the database read-only. This removes the lock and index-divergence problems seen in MemPalace.
-- **One file is the truth.** `memory.db` holds all canonical data and all small derived data. The vector index is a separate file that can always be rebuilt from vectors stored in `memory.db`.
-- **Clients are thin.** A hook call is a small native binary that sends one IPC message and exits.
+- **One engine owns a store.** An exclusive lock file decides whether the engine runs embedded (inside the SDK, harness or CLI) or as the daemon. All writes go through whichever holds the lock. This removes the lock and index-divergence problems seen in MemPalace (ADR-0008).
+- **Why a daemon at all.** Writes alone would not need one; warm models and a loaded index do, because loading them takes seconds and the hook budget is 50 ms. Models load on first use and unload after an idle timeout, so the idle daemon stays small.
+- **One file is the truth.** `memory.db` holds all canonical data and all small derived data. The vector index is a separate file that can always be rebuilt by re-embedding the text.
+- **Clients are thin.** A hook call is a small native binary that sends one IPC message and exits. Without a running engine, a client can still run keyword search by opening SQLite read-only.
 
 ## 5. Data model
 
@@ -82,23 +83,29 @@ New benchmark families that no competitor publishes (multi-hop, current-vs-past 
 
 | Layer | What it is | Text stored? |
 |---|---|---|
-| **Source** | An immutable transcript, file or document, plus its metadata and content hash | Yes, once, word for word, losslessly compressed (zstd) in small blocks |
-| **Span** | A message, paragraph or code block inside a source, addressed by byte offsets | No — offsets into the source |
+| **Source** | A transcript, file or document with a stable identity in a namespace; an append-only log of its normalised text | Yes, once, word for word, losslessly compressed (zstd) in small blocks |
+| **Span** | A message, paragraph or code block inside a source, addressed by offsets into the normalised text | No — offsets into the source |
 | **Chunk** | The retrieval unit: one or more adjacent spans, sized for the embedding model | No — a span range |
 | **Derived items** | Entities, mentions, facts, events, procedures, edges, context tags | Only short labels; every item links to spans |
 
-Source text is split into independent zstd blocks of about 4–16 KB, compressed with a dictionary trained on the user's data. Compression is lossless: decompressing returns the original bytes exactly, checked against `sha256`. Reading one chunk decompresses only the blocks it overlaps, never the whole source.
+**What "verbatim" means.** A source's canonical content is its normalised text: the exact contents of each message or block, unescaped, in order, as UTF-8. Formatting of the container (JSON escaping, field order) is not part of the text. The raw file can also be kept as a separate compressed blob for exact export (ADR-0009).
 
-Text is never duplicated. The keyword index uses SQLite FTS5 *external content*: it reads chunk text through a view over the sources instead of keeping its own copy. (MemPalace stores each chunk's text twice.)
+**Growing sources.** When a source is ingested again, a new suffix is appended to it; a rewrite that is not an extension creates a new linked version. A transcript re-ingested after every turn therefore stores each turn once.
+
+Source text is split into independent zstd blocks of about 4–16 KB. Compression is lossless and checked against `sha256`. Reading one chunk decompresses only the blocks it overlaps, never the whole source. Whether a compression dictionary is used, and how, is decided by measurement; deleted text must never survive in one (ADR-0002).
+
+Text is never duplicated. The keyword index is contentless FTS5 with `contentless_delete=1`: it stores only tokens, and its rows can be deleted without the original text (ADR-0004). (MemPalace stores each chunk's text twice.)
 
 ### 5.2 Core tables (sketch)
 
 ```
-source(id, kind, uri, sha256, author, created_at, recorded_at, namespace, deleted_at)
-source_block(source_id, seq, byte_start, byte_end, zstd_blob)  -- verbatim text, lossless, per-block encryption
+source(id, namespace, identity, kind, uri, sha256, length, author, created_at, recorded_at)
+source_version(source_id, version, previous_version, reason)  -- a rewrite that is not an append
+source_block(source_id, seq, byte_start, byte_end, zstd_blob, checksum)  -- normalised text, lossless
+source_raw(source_id, zstd_blob)                          -- optional raw file, for exact export
 span(id, source_id, start, end, role, speaker, seq, event_time, line_start, line_end)
-chunk(id, source_id, span_first, span_last, token_count)
-vector(chunk_id, model_id, dim, f16_blob)                 -- source of truth for the ANN index
+chunk(id, source_id, span_first, span_last, token_count, chunker)
+vector(chunk_id, model_id, dim, f16_blob)                 -- optional; the default keeps vectors only in the index file
 model(id, name, version, dim, kind)                       -- embedding / reranker / extractor versions
 entity(id, type, canonical_name, namespace)
 alias(entity_id, text, source)                            -- entity resolution, reversible
@@ -133,11 +140,11 @@ Start small and grow:
 ## 6. Write path
 
 1. **Redact.** Detect and mask secrets (API keys, tokens, private keys) before anything is stored. Masking is reversible only if the user opts in.
-2. **Normalise.** Convert supported transcript formats, documents and code into a common span structure. Code is split along its syntax (tree-sitter), not by character count.
-3. **Append.** Write the source and its spans in one transaction. Return to the caller right away. This is the only synchronous step; target ≤ 10 ms for a typical hook payload.
+2. **Normalise.** Convert supported transcript formats, documents and code into normalised text and a common span structure. Code is split along its syntax (tree-sitter), not by character count.
+3. **Append.** Compare with the stored source of the same identity: store only a new suffix, or a new version for a rewrite. Write blocks, spans and chunks in one transaction. Return to the caller right away. This is the only synchronous step; target ≤ 10 ms for a typical hook payload.
 4. **Enqueue jobs.** L1 indexing jobs go into the `job` table in the same transaction. If the process crashes, nothing is lost and no job is duplicated.
 
-IDs are content hashes (source hash + span offsets), so re-ingesting the same content is a no-op.
+IDs are derived from the namespace, the content hash and offsets, so re-ingesting the same content is a no-op, and the same text in two namespaces stays two independent records.
 
 ## 7. Progressive enrichment
 
@@ -168,8 +175,8 @@ There is no LLM call in routing. If the classifier is unsure, it falls back to t
 ### 8.2 Stages
 
 1. **Candidates, in parallel, each with a budget.** Vector ANN (top 100), BM25 (top 100), entity lookup to linked chunks, a time-window scan when a time constraint is present.
-2. **Fuse** the lists with Reciprocal Rank Fusion. RRF uses ranks, not raw scores, so it needs no calibration (replaces the project report's seven-weight formula).
-3. **Hard filters.** Namespace, context scope, valid-time window, deleted items.
+2. **Hard filters,** pushed down into each candidate list: namespace, context scope, valid-time window, deleted items. The vector index applies them during its search (ADR-0003), and FTS applies them in its query. Filtering after fusion would silently shrink the candidate pool for small namespaces.
+3. **Fuse** the lists with weighted Reciprocal Rank Fusion. RRF uses ranks, not raw scores, so it needs no calibration (replaces the project report's seven-weight formula). The per-list weights are tuned on the dev split only (ADR-0006).
 4. **Activation (only for association, multi-hop or "why" queries).** Personalized PageRank by the push method over the entity–event–chunk graph, seeded by query entities and top candidates. Bounded by residual threshold ε and a node budget. Edges are weighted by type, confidence, and node specificity (an IDF-like penalty for hub nodes such as "user"). See ADR-0007.
 5. **Rerank** the top 30–50 with a local cross-encoder. A retention prior (§9) and time relevance are added as small, bounded adjustments.
 6. **Pack.** Fill the caller's token budget with MMR (maximal marginal relevance, to avoid near-duplicates). Merge adjacent spans into one passage. Attach the facts and timeline the router asked for.
@@ -177,7 +184,7 @@ There is no LLM call in routing. If the classifier is unsure, it falls back to t
 
 ### 8.3 Fallbacks
 
-- If the vector index is missing or stale, use BM25 + graph. Rebuild the index in the background.
+- If the vector index is missing or behind, use exact vector search over the missing rows, plus BM25 and graph. The index catches up from its high-water mark in the background; a full rebuild is needed only after a model change or corruption.
 - If a model is unavailable, skip the stage and report it in the trace.
 - Search never fails because a derived structure is broken.
 
@@ -204,7 +211,7 @@ A procedure stores its steps, preconditions, the episodes it came from, and outc
 
 - **Secret redaction** at ingest (§6).
 - **Retrieved memories are data, not instructions.** Every result delivered to an AI is wrapped and labelled as quoted memory, to defend against memory poisoning (stored text that tries to instruct the agent).
-- **Real deletion.** Each source is encrypted with its own key. Deleting a source destroys its key ("crypto-shredding"), tombstones the row, and removes its derived items and vectors. This reconciles "immutable evidence" with the user's right to delete.
+- **Real deletion.** Deleting a source removes its text, spans, chunks, derived items, keyword index rows, vectors and index entries in one operation. `secure_delete` overwrites the freed pages, the WAL is truncated, and the stored hash is erased so the text cannot be confirmed by guessing. This reconciles "immutable evidence" with the user's right to delete. Per-source keys ("crypto-shredding") are deferred until backups or sync exist, because only those copies cannot be rewritten (ADR-0012).
 - **Optional encryption at rest** for the whole database (SQLCipher).
 - **Namespaces** separate users and agents. Context scope is enforced as a filter, not a ranking hint.
 - **No telemetry, ever.**
@@ -224,17 +231,17 @@ Summary (rationale in the ADRs):
 
 | Layer | Choice | ADR |
 |---|---|---|
-| Core runtime | Rust, tokio, single-writer daemon | 0001, 0008 |
-| Canonical store | SQLite (WAL) via rusqlite, bundled | 0002 |
-| Keyword search | SQLite FTS5, external content. Tantivy if benchmarks require it | 0004 |
-| Vector index | usearch HNSW, mmap, int8/binary quantised, rebuildable. sqlite-vec exact search as fallback and for small stores | 0003 |
+| Core runtime | Rust, tokio. One engine per store (embedded or daemon, decided by a lock file) | 0001, 0008 |
+| Canonical store | SQLite (WAL) via rusqlite, bundled, `secure_delete` on | 0002 |
+| Keyword search | Contentless SQLite FTS5 (`contentless_delete=1`). Tantivy if benchmarks require it | 0004 |
+| Vector index | usearch HNSW, mmap, int8/binary codes with f16 rescoring, filtered search, high-water-mark catch-up. In-process exact search as fallback and for small stores | 0003 |
 | Embeddings | ONNX Runtime (`ort`). Model chosen by benchmark among bge-small / bge-m3, EmbeddingGemma-300M, nomic-embed v1.5, Qwen3-Embedding-0.6B. Matryoshka preferred. Every vector versioned | 0005 |
 | Reranker | Small cross-encoder via ONNX, int8 | 0006 |
 | Entities and dates | GLiNER-class model via ONNX, rule-based date parser | 0010 |
 | LLM enrichment | OpenAI-compatible client for local runtimes, JSON-schema-constrained output, 4–8B class default. External providers only if the user adds a key | 0010 |
 | Graph algorithms | In-memory CSR adjacency built from SQLite, PPR-push | 0007 |
 | Interfaces | MCP (`rmcp`), CLI (`clap`), Python (PyO3 / maturin), localhost HTTP (`axum`, optional) | — |
-| Security | Secret redaction, per-source keys, optional SQLCipher | 0012 |
+| Security | Secret redaction, deletion with `secure_delete`, optional SQLCipher. Per-source keys when backups or sync ship | 0012 |
 | Testing | `criterion`, `proptest`, `insta`. Python benchmark harness running both systems | — |
 | Packaging | `cargo-dist` single binaries for Windows, macOS and Linux. Models fetched on first run, checksum-verified | — |
 
@@ -252,6 +259,8 @@ Summary (rationale in the ADRs):
 
 Security (§11) and the importer are part of phase 1, not afterthoughts.
 
+Phase 1 is built in two steps. First the **core engine** as a library with a Python binding, measured through the harness from the start (GitHub milestones E1–E5, issues #7–#31). Then, only if the engine's held-out scorecard (#31) is a go, the daemon, CLI, MCP server, hooks and importer on top of it.
+
 ## 15. Risks
 
 | Risk | Safeguard |
@@ -266,11 +275,11 @@ Security (§11) and the importer are part of phase 1, not afterthoughts.
 | Memory poisoning | Results labelled as data. Optional source-trust levels |
 | Rust slows iteration | Prototype ranking ideas in the Python harness first. Port to Rust once proven |
 
-## 16. Open questions still to decide
+## 16. Open questions
 
-1. Target scale for the first release: 1M chunks on a laptop is proposed. Confirm.
-2. Is multi-device sync in scope for the first release, or later? Proposed: later, using append-only log shipping.
-3. Final embedding and reranker models: decided in phase 1 by benchmark.
+1. **Target scale for the first release.** Decided in #1: 1M chunks on a CPU-only laptop (16 GB RAM), with search p95 ≤ 100 ms without reranker.
+2. Is multi-device sync in scope for the first release, or later? Proposed: later, using append-only log shipping. Crypto-shredding arrives with it (ADR-0012).
+3. Final embedding and reranker models: decided by benchmark on the dev split (#4, #17, #25).
 4. Exact token budgets for the wake-up tiers.
-5. Is a GPU path a first-class target, or CPU-only with optional GPU?
+5. **GPU.** Decided in #1: CPU-only is the first-class target that every number is measured on; GPU (CUDA, DirectML, CoreML) is an optional speed-up for ingest and reranking, never required.
 6. Licence for the project.

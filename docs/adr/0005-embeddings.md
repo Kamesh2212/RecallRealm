@@ -1,6 +1,6 @@
 # ADR-0005: Embeddings — ONNX Runtime, versioned, chosen by benchmark
 
-**Status:** Proposed — model choice made in phase 1
+**Status:** Accepted (issue #1) — model choice made by issues #4 and #17
 
 ## Context
 MemPalace defaults to all-MiniLM-L6-v2 (384 dimensions, English-trained). Newer small models are stronger and multilingual. Changing models later must not require downtime.
@@ -15,6 +15,8 @@ MemPalace defaults to all-MiniLM-L6-v2 (384 dimensions, English-trained). Newer 
 - Prefer **Matryoshka** models, whose vectors still work when cut to fewer dimensions (for example 256), to save space.
 - Record the producing model and version on **every vector**. A model change re-embeds in the background. Search uses the old vectors until the new ones are complete.
 - Models are downloaded on first run, verified by checksum, and stored locally. No content leaves the machine.
+- Models load on first use and unload after an idle timeout (ADR-0008).
+- Query and passage inputs use the prefixes or instructions each model expects.
 
 ## Consequences
 - Model upgrades are routine and safe.

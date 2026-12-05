@@ -27,6 +27,8 @@ The list is reviewed before every release. A new system joins as soon as it has 
   2. **Answer track:** end-to-end question answering. Every system's retrieved context goes to the **same answering model with the same prompt**, and is graded by the **same judge**. This removes the answering model as a variable.
   3. **Cost track:** LLM calls and tokens per 1,000 ingested messages and per query, ingest time, and money spent where a paid API is involved.
 - **Published numbers are not enough.** Competitors' published results use different metrics, judges and settings, and some are disputed. A result counts only from our own run.
+- **Dev/test split.** Every benchmark has a fixed, seeded split committed in `bench/`. All tuning (models, chunking, fusion weights, reranker, packing) uses the **dev** split only. The **test** split runs only at release gates, once per gate, for RecallRealm and every competitor alike, and its results are never used for tuning. Proposed split: LoCoMo conversations 1–5 dev, 6–10 test; LongMemEval-S and LongMemEval-M halved by a fixed seed.
+- **Ranking, not only recall.** R@1 and MRR are reported next to every R@k; at small haystacks R@k saturates and ranking is where systems differ.
 - **Significance:** paired bootstrap or McNemar tests on per-question results. "Beats" means statistically significant, not a higher number.
 - **Hardware:** recorded with every run (CPU, RAM, disk, OS, GPU if used). Primary target: CPU-only laptop.
 - **Runs:** 5 runs per latency figure. Report p50, p95 and p99. Cold start and warm start are reported separately.
@@ -39,6 +41,7 @@ The list is reviewed before every release. A new system joins as soon as it has 
 | Benchmark | Retrieval metric | Answer metric | Best competitor (our run) | RecallRealm | Target |
 |---|---|---|---|---|---|
 | LongMemEval (500 q) | R@5 | Judge accuracy | — | — | best of all |
+| LongMemEval-M (~500 sessions per question) | R@5, R@1 | Judge accuracy | — | — | best of all |
 | LoCoMo (1,986 q) | R@10 | Judge accuracy | — | — | best of all |
 | ConvoMem | Avg recall | — | — | — | best of all |
 | MemBench | R@5 | Accuracy | — | — | best of all |
@@ -77,7 +80,8 @@ Built in phase 0. Each set has ground-truth evidence spans, so recall and precis
 | Measure | Target |
 |---|---|
 | Disk per 1,000 memories (all files) | lower than every competitor |
-| Idle RAM of the daemon | lower than every competitor |
+| Idle RAM of the daemon, models unloaded | lower than every competitor |
+| Idle RAM of the daemon, models loaded | report |
 | RAM at 1M chunks | report; budget set after phase 1 |
 | LLM calls per 1,000 ingested chunks (L2) | fewer than every LLM-based competitor |
 | LLM calls per query | 0 in default mode |
