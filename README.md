@@ -2,7 +2,7 @@
 
 A local-first memory system for people and AI agents. It combines semantic, episodic, temporal, associative, contextual and procedural memory over one store of original, word-for-word evidence.
 
-**Status:** design phase. No code yet.
+**Status:** design approval ([#1](https://github.com/Kamesh2212/RecallRealm/issues/1)) and benchmark harness ([bench/](bench/)). Core engine work is planned in issues #2–#31.
 
 ## Goal
 
@@ -23,6 +23,7 @@ It must stay lightweight, run locally, and make zero external API calls by defau
 | [docs/review/project-report-review.md](docs/review/project-report-review.md) | Gaps found in the initial project report, and where the design addresses each one |
 | [docs/benchmarks/scorecard.md](docs/benchmarks/scorecard.md) | Targets, competitor list and method for comparing against every comparable system |
 | [docs/adr/](docs/adr/) | Architecture decision records, one per major decision |
+| [bench/](bench/) | Benchmark harness (rrbench) and step 0 findings |
 
 ## Architecture decisions
 
@@ -30,15 +31,15 @@ It must stay lightweight, run locally, and make zero external API calls by defau
 |---|---|
 | [0001](docs/adr/0001-rust-core.md) | Rust core, Python at the edges |
 | [0002](docs/adr/0002-sqlite-canonical-store.md) | SQLite as the single canonical store |
-| [0003](docs/adr/0003-vector-index.md) | usearch vector index, rebuildable; sqlite-vec fallback |
-| [0004](docs/adr/0004-keyword-search.md) | FTS5 with external content (no duplicated text) |
+| [0003](docs/adr/0003-vector-index.md) | usearch vector index: one vector copy, filtered search, catch-up; exact fallback |
+| [0004](docs/adr/0004-keyword-search.md) | Contentless FTS5 (no duplicated text, deletable) |
 | [0005](docs/adr/0005-embeddings.md) | ONNX embeddings, versioned, chosen by benchmark |
-| [0006](docs/adr/0006-ranking.md) | RRF fusion, hard filters, local reranker |
+| [0006](docs/adr/0006-ranking.md) | Weighted RRF, pushed-down filters, local reranker |
 | [0007](docs/adr/0007-activation-ppr.md) | Spreading activation as Personalized PageRank (push) |
-| [0008](docs/adr/0008-single-writer-daemon.md) | Single-writer daemon with an outbox job queue |
-| [0009](docs/adr/0009-granularity.md) | Source → Span → Chunk → derived items |
+| [0008](docs/adr/0008-single-writer-daemon.md) | One engine per store (embedded or daemon), lazy models, outbox jobs |
+| [0009](docs/adr/0009-granularity.md) | Normalised-text sources as append-only logs → Span → Chunk → derived items |
 | [0010](docs/adr/0010-extraction.md) | Local extraction first; LLM only for selected chunks |
 | [0011](docs/adr/0011-retention.md) | Retention as a ranking prior, never deletion |
-| [0012](docs/adr/0012-security.md) | Redaction, poisoning defence, crypto-shredding, namespaces |
+| [0012](docs/adr/0012-security.md) | Redaction, poisoning defence, real deletion via secure_delete, namespaces |
 
-All ADRs are **Proposed** until reviewed.
+ADRs 0001–0006, 0008, 0009 and 0012 are **Accepted** (amended in review, issue #1). ADRs 0007, 0010 and 0011 belong to later phases and stay **Proposed**.

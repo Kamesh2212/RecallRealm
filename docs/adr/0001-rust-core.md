@@ -1,6 +1,6 @@
 # ADR-0001: Rust core with Python at the edges
 
-**Status:** Proposed
+**Status:** Accepted (issue #1)
 
 ## Context
 RecallRealm must beat every comparable memory system, most of which are written in Python, on hook latency, cold start, idle RAM and throughput. Interpreter start-up plus importing a vector-database client costs more than the whole hook budget we are targeting (≤ 50 ms p95).
