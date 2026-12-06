@@ -103,9 +103,14 @@ pub(super) fn run(conn: &Connection) -> Result<Report> {
         )?,
     );
     // An index that claims chunks the store does not have belongs to another store.
-    let max_chunk: i64 = conn.query_row("SELECT coalesce(max(rowid), 0) FROM chunk", [], |r| {
-        r.get(0)
-    })?;
+    // Deleted chunks keep their rowids reserved (`rowid_floor`), so the marks may sit above the
+    // last chunk that still exists.
+    let max_chunk: i64 = conn.query_row(
+        "SELECT max(coalesce((SELECT max(rowid) FROM chunk), 0),
+                    coalesce((SELECT floor FROM rowid_floor WHERE name = 'chunk'), 0))",
+        [],
+        |r| r.get(0),
+    )?;
     let mut stmt = conn.prepare("SELECT name, high_water FROM index_state ORDER BY name")?;
     let marks = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?

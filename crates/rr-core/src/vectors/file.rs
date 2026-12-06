@@ -64,6 +64,8 @@ impl VectorFile {
     /// A header for another model or dimension is [`Error::Corrupt`].
     pub fn open(path: impl AsRef<Path>, model_id: i64, dim: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
+        // A purge that crashed before its rename leaves its half-written copy behind.
+        let _ = std::fs::remove_file(purge_path(&path));
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -256,6 +258,63 @@ impl VectorFile {
         Ok(present.len())
     }
 
+    /// Removes the vectors of `rowids` and rewrites the file without any trace of them: the
+    /// live records go to a new file, which is made durable and then renamed over the old one.
+    /// Unlike [`VectorFile::remove`] it also drops the bytes of every earlier, replaced or
+    /// removed record, so nothing of a deleted chunk's vector stays. A crash leaves either the
+    /// old file or the new one, never a mix. Returns how many live vectors it removed.
+    pub fn purge(&mut self, rowids: &[i64]) -> Result<usize> {
+        let removed = rowids.iter().filter(|r| self.slots.contains_key(r)).count();
+        if removed == 0 && self.dead == 0 {
+            return Ok(0);
+        }
+        for r in rowids {
+            self.take(*r);
+        }
+        let mut live: Vec<(i64, u64, usize)> =
+            self.slots.iter().map(|(&r, &(t, s))| (r, t, s)).collect();
+        live.sort_unstable();
+        let mut buf = self.header().to_vec();
+        let mut data = Vec::with_capacity(live.len() * self.dim);
+        let mut owner = Vec::with_capacity(live.len());
+        let mut slots = HashMap::with_capacity(live.len());
+        for (i, &(rowid, tag, slot)) in live.iter().enumerate() {
+            let v = &self.data[slot * self.dim..(slot + 1) * self.dim];
+            let start = buf.len();
+            buf.push(ADD);
+            buf.extend_from_slice(&rowid.to_le_bytes());
+            buf.extend_from_slice(&tag.to_le_bytes());
+            for x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            let c = check(&buf[start..]);
+            buf.extend_from_slice(&c);
+            data.extend_from_slice(v);
+            owner.push(rowid);
+            slots.insert(rowid, (tag, i));
+        }
+        if self.high_water > 0 {
+            short(&mut buf, MARK, self.high_water);
+        }
+        let tmp = purge_path(&self.path);
+        let mut next = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        next.write_all(&buf)?;
+        next.sync_all()?;
+        // Release the old file before the rename (Windows cannot replace an open file).
+        drop(std::mem::replace(&mut self.file, next));
+        std::fs::rename(&tmp, &self.path)?;
+        self.file.seek(SeekFrom::End(0))?;
+        (self.data, self.owner, self.slots) = (data, owner, slots);
+        self.free.clear();
+        self.dead = 0;
+        Ok(removed)
+    }
+
     /// The vector of chunk `rowid` (as stored, f16 widened) and its chunker tag.
     pub fn get(&self, rowid: i64) -> Option<(u64, Vec<f32>)> {
         let &(tag, slot) = self.slots.get(&rowid)?;
@@ -322,6 +381,25 @@ impl VectorFile {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Where [`VectorFile::purge`] writes the new file before it replaces the old one.
+fn purge_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".purge");
+    path.with_file_name(name)
+}
+
+/// [`VectorFile::purge`] for the vector file at `path`, whatever model it belongs to (read from
+/// its header), without an encoder or an engine. A file that is not a vector file is left alone.
+pub fn purge_file(path: &Path, rowids: &[i64]) -> Result<usize> {
+    let mut head = [0u8; HEADER];
+    if File::open(path)?.read_exact(&mut head).is_err() || &head[..8] != MAGIC {
+        return Ok(0);
+    }
+    let model = i64::from_le_bytes(head[8..16].try_into().expect("8 bytes"));
+    let dim = u32::from_le_bytes(head[16..20].try_into().expect("4 bytes")) as usize;
+    VectorFile::open(path, model, dim)?.purge(rowids)
 }
 
 fn short(buf: &mut Vec<u8>, kind: u8, rowid: i64) {

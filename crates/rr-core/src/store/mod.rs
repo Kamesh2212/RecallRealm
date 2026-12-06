@@ -4,6 +4,7 @@
 //! migrations. Before migrating a store that already has data, it writes a backup copy next to
 //! the database. [`Store::doctor`] checks the store for damage and inconsistencies.
 
+pub mod delete;
 mod doctor;
 pub mod ingest;
 pub mod text;
@@ -27,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0005_job_runner.sql"),
     include_str!("migrations/0006_keyword.sql"),
     include_str!("migrations/0007_keyword_seq.sql"),
+    include_str!("migrations/0008_deletion.sql"),
 ];
 
 /// The schema version this engine writes.
