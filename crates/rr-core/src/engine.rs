@@ -8,6 +8,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rusqlite::Connection;
 
 use crate::codec::Dictionary;
 use crate::config::Config;
@@ -17,7 +20,9 @@ use crate::models::{self, Embedder, EmbedderOptions};
 use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
 use crate::redact;
 use crate::store::Store;
+use crate::store::ingest::JOB_UNINDEX;
 use crate::store::ingest::{self, Ingested};
+use crate::vectors::{Encoder, Vectors};
 use crate::{jobs, keyword};
 
 /// A document to ingest: the harness's `Doc`.
@@ -50,6 +55,7 @@ pub struct Engine {
     store: Store,
     config: Config,
     embedder: Option<(Embedder, i64)>,
+    vectors: Option<Arc<Mutex<Vectors>>>,
     dir: PathBuf,
     _lock: File,
 }
@@ -99,11 +105,22 @@ impl Engine {
             }
             None => None,
         };
+        let vectors = match &embedder {
+            Some((e, id)) => Some(Arc::new(Mutex::new(Vectors::open(
+                store.conn(),
+                &dir,
+                *id,
+                e.dim(),
+                config.vectors.sqlite_copy,
+            )?))),
+            None => None,
+        };
         tracing::info!(store = %dir.display(), "engine opened");
         Ok(Self {
             store,
             config,
             embedder,
+            vectors,
             dir,
             _lock: lock,
         })
@@ -118,6 +135,13 @@ impl Engine {
     /// loads on first use and unloads after `models.idle_unload_secs` unused.
     pub fn embedder(&self) -> Option<(&Embedder, i64)> {
         self.embedder.as_ref().map(|(e, id)| (e, *id))
+    }
+
+    /// The configured embedder's vectors, if any.
+    pub fn vectors(&self) -> Option<MutexGuard<'_, Vectors>> {
+        self.vectors
+            .as_ref()
+            .map(|v| v.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// The store directory.
@@ -154,16 +178,56 @@ impl Engine {
         ingest::ingest_redacted(conn, ns, &src, &redactions, &chunker, &Dictionary::None)
     }
 
-    /// Runs the background jobs that are due now (keyword indexing) until none is left. Hooks
-    /// leave this to a worker pool; batch callers (the SDK, the harness) call it after ingest.
+    /// Runs the background jobs that are due now (keyword indexing, removals) until none is
+    /// left, then embeds every chunk not embedded yet with the configured embedder (loading it
+    /// if needed). Hooks leave this to a worker pool; batch callers (the SDK, the harness) call
+    /// it after ingest.
     pub fn run_jobs(&mut self) -> Result<jobs::Stats> {
+        let stats = self.drain_jobs()?;
+        if let Some((embedder, _)) = &self.embedder {
+            let embedder = embedder.clone();
+            self.embed_pending(&embedder)?;
+        }
+        Ok(stats)
+    }
+
+    /// Like [`Engine::run_jobs`], embedding with `encoder` instead of the configured embedder
+    /// (it must have the configured model's dimension). For tests and for callers that bring
+    /// their own encoder.
+    pub fn run_jobs_with(&mut self, encoder: &dyn Encoder) -> Result<jobs::Stats> {
+        let stats = self.drain_jobs()?;
+        self.embed_pending(encoder)?;
+        Ok(stats)
+    }
+
+    fn drain_jobs(&mut self) -> Result<jobs::Stats> {
+        let mut handlers = keyword::handlers();
+        if let Some(v) = &self.vectors {
+            let keyword = handlers[JOB_UNINDEX].clone();
+            handlers.insert(
+                JOB_UNINDEX.to_owned(),
+                Arc::new(Unindex {
+                    keyword,
+                    vectors: v.clone(),
+                }),
+            );
+        }
         jobs::drain(
             self.store.conn(),
             "engine",
-            &keyword::handlers(),
+            &handlers,
             crate::store::now_ms(),
             &jobs::Policy::default(),
         )
+    }
+
+    /// Embeds the chunks above the vectors' high-water mark; returns how many.
+    fn embed_pending(&mut self, encoder: &dyn Encoder) -> Result<usize> {
+        let Some(v) = &self.vectors else {
+            return Ok(0);
+        };
+        let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
+        v.catch_up(self.store.conn(), encoder)
     }
 
     /// Searches `namespace` for `query`, best first, at most `k` hits. `query_time` is the
@@ -193,6 +257,32 @@ impl Engine {
 
     /// Closes the engine and releases the store lock. Dropping it does the same.
     pub fn close(self) {}
+}
+
+/// The `unindex` job: drops a removed chunk from the keyword index, then from the vectors.
+struct Unindex {
+    keyword: Arc<dyn jobs::Handler>,
+    vectors: Arc<Mutex<Vectors>>,
+}
+
+impl jobs::Handler for Unindex {
+    fn run(&self, conn: &Connection, batch: &[jobs::Job]) -> Vec<jobs::Outcome> {
+        let mut out = self.keyword.run(conn, batch);
+        let ok: Vec<i64> = batch
+            .iter()
+            .zip(&out)
+            .filter(|(_, o)| o.is_ok())
+            .map(|(j, _)| j.target_id)
+            .collect();
+        let mut v = self.vectors.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = v.remove(conn, &ok) {
+            let e = e.to_string();
+            for o in out.iter_mut().filter(|o| o.is_ok()) {
+                *o = Err(e.clone());
+            }
+        }
+        out
+    }
 }
 
 fn parse_time(t: &str) -> Option<i64> {

@@ -22,6 +22,16 @@ pub struct Config {
     pub redaction: Redaction,
     /// BM25 keyword scoring.
     pub keyword: Keyword,
+    /// Where vectors are kept.
+    pub vectors: VectorStorage,
+}
+
+/// Vector storage (ADR-0003). The vector file next to the store is always kept.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VectorStorage {
+    /// Also keep an f16 copy in SQLite, so a lost vector file is rebuilt without the model.
+    pub sqlite_copy: bool,
 }
 
 /// BM25 settings (ADR-0004). The defaults match the reference recipe.

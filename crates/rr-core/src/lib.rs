@@ -16,6 +16,7 @@ pub mod models;
 pub mod normalise;
 pub mod redact;
 pub mod store;
+pub mod vectors;
 
 pub use config::Config;
 pub use engine::{Document, Engine, Hit};

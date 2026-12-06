@@ -12,6 +12,13 @@ use rr_core::store::text;
 use rr_core::{Config, Document, Engine};
 use rusqlite::Connection;
 
+/// The default configuration without an embedder: these tests need no model.
+fn keyword_only() -> Config {
+    let mut c = Config::default();
+    c.models.embedder = None;
+    c
+}
+
 fn doc(id: &str, text: &str) -> Document {
     Document {
         id: id.into(),
@@ -125,7 +132,7 @@ fn tokens_fold_case_and_diacritics() {
 #[test]
 fn bm25_matches_the_formula_from_scratch() {
     let dir = tempfile::tempdir().unwrap();
-    let mut eng = Engine::open(dir.path(), Config::default()).unwrap();
+    let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
     let texts = corpus(300, 1);
     let docs: Vec<Document> = texts
         .iter()
@@ -178,7 +185,7 @@ fn bm25_matches_the_formula_from_scratch() {
 #[test]
 fn namespaces_keep_their_own_statistics() {
     let dir = tempfile::tempdir().unwrap();
-    let mut eng = Engine::open(dir.path(), Config::default()).unwrap();
+    let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
     eng.ingest(
         "a",
         &[doc("1", "lisbon trip in may"), doc("2", "rent is due")],
@@ -214,7 +221,7 @@ fn namespaces_keep_their_own_statistics() {
 #[test]
 fn delete_by_rowid_needs_no_text() {
     let dir = tempfile::tempdir().unwrap();
-    let mut eng = Engine::open(dir.path(), Config::default()).unwrap();
+    let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
     eng.ingest(
         "a",
         &[doc("1", "the quokka smiled"), doc("2", "a quiet afternoon")],
@@ -248,7 +255,7 @@ fn delete_by_rowid_needs_no_text() {
 #[test]
 fn the_index_follows_appends_and_rewrites() {
     let dir = tempfile::tempdir().unwrap();
-    let mut eng = Engine::open(dir.path(), Config::default()).unwrap();
+    let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
     let words = corpus(40, 3);
     // a conversation growing one turn at a time, then rewritten
     for n in 1..=words.len() {
@@ -296,7 +303,7 @@ fn the_index_follows_appends_and_rewrites() {
 #[test]
 fn code_substring_search() {
     let dir = tempfile::tempdir().unwrap();
-    let mut eng = Engine::open(dir.path(), Config::default()).unwrap();
+    let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
     let src = rr_core::normalise::normalise(
         rr_core::normalise::Format::Text,
         "lib.rs",
@@ -424,7 +431,7 @@ fn recipe_parity_on_locomo() {
     let py_time = t.elapsed();
     let want: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
 
-    let mut eng = Engine::open(dir.path().join("store"), Config::default()).unwrap();
+    let mut eng = Engine::open(dir.path().join("store"), keyword_only()).unwrap();
     let (mut queries, mut top1, mut overlap, mut rho_sum, mut max_diff) = (0, 0, 0.0, 0.0, 0f64);
     let mut multi_chunk = 0;
     let mut search_time = std::time::Duration::ZERO;
@@ -504,7 +511,7 @@ fn recipe_parity_on_locomo() {
 #[ignore = "timing; run with --release"]
 fn keyword_scale_100k() {
     let dir = tempfile::tempdir().unwrap();
-    let mut eng = Engine::open(dir.path(), Config::default()).unwrap();
+    let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
     let texts = corpus(100_000, 5);
     let docs: Vec<Document> = texts
         .iter()
