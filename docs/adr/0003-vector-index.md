@@ -31,3 +31,10 @@ Approximate nearest-neighbour search is the hottest part of retrieval. MemPalace
 - Until the HNSW index (#21), the per-model "index file" is `vectors-<model id>.rrv`: an append-only log of checksummed f16 records (add, remove, high-water mark) behind a header naming the model and dimension. A torn tail is cut off on open; a file for another model is set aside and rebuilt.
 - Embedding is a catch-up from the high-water mark (`index_state` `vector:<model id>`) in batches of 64 chunks, not one outbox job per chunk: chunk rowids only grow, so "above the mark" is exactly the work left. The batch is made durable in the file before the mark moves in SQLite. A lost or behind file is completed from the SQLite copy when it is on, otherwise the mark moves back and the chunks are embedded again.
 - Every vector carries its model (file and `vector.model`) and a tag of its chunk's chunker (`vectors::chunker_tag(chunk.chunker)`).
+
+## Implementation notes (issue #20)
+- `vectors::VectorIndex` is the trait: `add`, `remove`, `search(query, k, filter)`, `high_water`, `len`, `dim`. Scores are dot products (cosine for the engine's unit vectors); results are best first, equal scores by chunk rowid ascending.
+- The exact f16 index is the vector file itself: it scans its contiguous slots, widening each row to f32 and taking the dot product in 16 lanes so the compiler vectorises it. No second copy in memory.
+- `Int8Index` holds int8 codes with one scale per vector (half the memory of f16), built from the vector file, for the footprint decision in #30.
+- The filter predicate runs inside the scan, so a filter that keeps 1 row in 100 still returns the best `k` of those rows.
+- Measured (release, one thread, 384 dimensions, k = 10): f16 p50 1.8 ms / p95 2.7 ms at 10k vectors and 18.7 / 28.2 ms at 100k; int8 1.1 / 1.5 ms and 11.0 / 14.8 ms. On a clustered corpus int8 recall@10 against f16 is at least 0.95. Against numpy brute force over the same f16 values, 100 of 100 queries gave identical ranked lists at 20k vectors (`tests/search.rs`, `bench/scripts/exact_topk.py`).

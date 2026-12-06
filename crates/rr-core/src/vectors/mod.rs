@@ -17,12 +17,14 @@
 //! through the existing `unindex` job.
 
 mod file;
+mod index;
 
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-pub use file::VectorFile;
+pub use file::{FREE, VectorFile};
+pub use index::{Filter, Hit, Int8Index, VectorIndex, dot};
 
 use crate::codec::Dictionary;
 use crate::error::{Error, Result};
