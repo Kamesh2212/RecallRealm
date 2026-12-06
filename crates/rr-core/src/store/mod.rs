@@ -5,6 +5,7 @@
 //! the database. [`Store::doctor`] checks the store for damage and inconsistencies.
 
 mod doctor;
+pub mod text;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
