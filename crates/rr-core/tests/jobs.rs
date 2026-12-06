@@ -302,22 +302,28 @@ fn a_pool_runs_every_job_exactly_once() {
 
 // ---- crash mid-job -----------------------------------------------------------------------------
 
-/// Child process for `killed_worker_loses_no_job`: runs jobs slowly until killed.
+/// Child process for `killed_worker_loses_no_job`: runs jobs; in batch number `RR_JOB_STALL`
+/// it writes the effects, drops a marker file and blocks, to be killed mid-job.
 #[test]
 #[ignore = "child process of killed_worker_loses_no_job"]
 fn job_kill_worker() {
     let Ok(dir) = std::env::var("RR_JOB_KILL_DIR") else {
         return;
     };
+    let stall: usize = std::env::var("RR_JOB_STALL").unwrap().parse().unwrap();
+    let marker = Path::new(&dir).join("in-job");
     let store = Store::open(Path::new(&dir).join("m.db")).unwrap();
     let c = store.conn();
     let effect = effect_handler();
+    let batches = std::sync::atomic::AtomicUsize::new(0);
     let h = handlers(vec![(
         "index",
         Arc::new(move |c: &Connection, jobs: &[Job]| -> Vec<Outcome> {
-            // the effect lands, then the worker may die before the job is completed
             let out = effect.run(c, jobs);
-            std::thread::sleep(Duration::from_millis(2));
+            if batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == stall {
+                std::fs::write(&marker, b"").unwrap();
+                std::thread::sleep(Duration::from_secs(600));
+            }
             out
         }),
     )]);
@@ -325,8 +331,10 @@ fn job_kill_worker() {
         batch: 4,
         ..policy()
     };
+    // each round's worker runs later than the last one's leases, like a restarted worker
+    let now: i64 = std::env::var("RR_JOB_NOW").unwrap().parse().unwrap();
     loop {
-        jobs::run_once(c, "child", &h, T0, &p).unwrap();
+        jobs::run_once(c, "child", &h, now, &p).unwrap();
     }
 }
 
@@ -337,12 +345,13 @@ fn killed_worker_loses_no_job() {
     {
         let store = Store::open(&db).unwrap();
         with_effect_table(store.conn());
-        enqueue(store.conn(), "index", 0..4000);
+        enqueue(store.conn(), "index", 0..400);
     }
     let exe = std::env::current_exe().unwrap();
-    let mut now = T0;
-    let mut killed_with_claims = 0;
-    for round in 0..5u64 {
+    let marker = dir.path().join("in-job");
+    let lease = policy().lease_ms;
+    for round in 0..5i64 {
+        let _ = std::fs::remove_file(&marker);
         let mut child = std::process::Command::new(&exe)
             .args([
                 "job_kill_worker",
@@ -351,13 +360,23 @@ fn killed_worker_loses_no_job() {
                 "--test-threads=1",
             ])
             .env("RR_JOB_KILL_DIR", dir.path())
+            .env("RR_JOB_STALL", (1 + round * 3).to_string())
+            .env("RR_JOB_NOW", (T0 + round * 2 * lease).to_string())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_millis(200 + (round * 131) % 300));
+        let t = std::time::Instant::now();
+        while !marker.exists() {
+            assert!(
+                t.elapsed() < Duration::from_secs(60),
+                "worker never reached the stall"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         child.kill().unwrap();
         child.wait().unwrap();
+        // killed holding one batch: its effects landed, the jobs are still claimed
         let store = Store::open(&db).unwrap();
         let running: i64 = store
             .conn()
@@ -367,14 +386,12 @@ fn killed_worker_loses_no_job() {
                 |r| r.get(0),
             )
             .unwrap();
-        killed_with_claims += usize::from(running > 0);
-        // the child's clock is T0; once its leases expire, the jobs are claimable again
-        now = now.max(T0 + policy().lease_ms + 1);
+        assert_eq!(running, 4, "round {round}");
     }
     let store = Store::open(&db).unwrap();
     let c = store.conn();
     let h = handlers(vec![("index", effect_handler())]);
-    let s = jobs::drain(c, "parent", &h, now, &policy()).unwrap();
+    let s = jobs::drain(c, "parent", &h, T0 + 5 * 2 * lease, &policy()).unwrap();
     let done: i64 = c
         .query_row("SELECT count(*) FROM effect", [], |r| r.get(0))
         .unwrap();
@@ -384,10 +401,11 @@ fn killed_worker_loses_no_job() {
         })
         .unwrap();
     eprintln!(
-        "killed 5 workers ({killed_with_claims} holding claims); parent finished {} jobs; {reruns} jobs ran twice",
+        "killed 5 workers mid-job; parent finished {} jobs; {reruns} jobs ran twice",
         s.done
     );
     assert_eq!(count(c), 0, "every job finished");
-    assert_eq!(done, 4000, "every target's effect is there");
-    assert!(killed_with_claims > 0, "no worker was killed mid-batch");
+    assert_eq!(done, 400, "every target's effect is there");
+    // each killed batch's effects landed but were never recorded, so they ran again
+    assert_eq!(reruns, 5 * 4);
 }
