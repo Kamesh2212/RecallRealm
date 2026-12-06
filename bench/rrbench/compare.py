@@ -5,7 +5,8 @@
 
 The first file is the baseline. Each other file is tested against it on the
 questions both runs answered: paired bootstrap on the metric, and an exact
-McNemar test on hit/miss (metric > 0).
+McNemar test on hit/miss (metric > 0). By default three metrics are compared:
+the primary one, its R@1, and MRR. Runs on different splits are refused.
 """
 
 from __future__ import annotations
@@ -32,17 +33,29 @@ def load(path: str) -> tuple[dict, dict[str, dict]]:
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("files", nargs="+")
-    ap.add_argument("--metric", default="")
+    ap.add_argument("--metric", default="", help="comma-separated; default: primary, R@1, MRR")
     args = ap.parse_args(argv)
 
     runs = [load(f) for f in args.files]
-    metric = args.metric or runs[0][0].get("primary_metric", "recall_any@5")
+    found = {s.get("split", "unknown") for s, _ in runs}
+    if len(found) > 1:
+        raise SystemExit(f"runs come from different splits {sorted(found)}; compare like with like")
+    primary = runs[0][0].get("primary_metric", "recall_any@5")
+    metrics_ = args.metric.split(",") if args.metric else [
+        primary, primary.split("@")[0] + "@1", "mrr"]
+    for i, metric in enumerate(metrics_):
+        if i:
+            print()
+        _table(runs, args.files, metric)
+
+
+def _table(runs: list[tuple[dict, dict]], files: list[str], metric: str) -> None:
     base_s, base = runs[0]
     name = lambda s, f: (s.get("system") or {}).get("name", Path(f).stem)  # noqa: E731
-    print(f"metric: {metric}   baseline: {name(base_s, args.files[0])}\n")
+    print(f"metric: {metric}   baseline: {name(base_s, files[0])}\n")
     print(f"{'system':<44} {'n':>5} {'mean':>7} {'diff':>10} {'95% CI':>18} "
           f"{'p(boot)':>8} {'+/-':>9} {'p(McN)':>8} {'p95 ms':>8}")
-    for (s, rows), f in zip(runs, args.files):
+    for (s, rows), f in zip(runs, files):
         common = sorted(set(rows) & set(base))
         a = [base[q][metric] for q in common]
         b = [rows[q][metric] for q in common]

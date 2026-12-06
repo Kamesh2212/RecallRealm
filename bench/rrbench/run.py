@@ -2,8 +2,12 @@
 
     uv run rrbench --system rag-minilm --dataset longmemeval --limit 50
     uv run --extra mempalace rrbench --system mempalace --dataset locomo
+    uv run rrbench --system rag-minilm --dataset locomo --split test --release-gate
 
-Output: results/<dataset>-<granularity>/<system>-<timestamp>.jsonl (+ .summary.json)
+Runs use the dev split unless told otherwise. The test split (and "all", which
+contains it) runs only with --release-gate: tune on dev, report test once.
+
+Output: results/<dataset>-<granularity>/<system>-<split>-<timestamp>.jsonl (+ .summary.json)
 """
 
 from __future__ import annotations
@@ -20,12 +24,21 @@ from pathlib import Path
 
 import psutil
 
-from rrbench import metrics, sysinfo
+from rrbench import metrics, splits, sysinfo
 from rrbench.datasets import DATASETS
 from rrbench.registry import make_system
 
 RESULTS = Path(__file__).resolve().parent.parent / "results"
-PRIMARY = {"longmemeval": "recall_any@5", "locomo": "recall_frac@10"}
+PRIMARY = {
+    "longmemeval": "recall_any@5",
+    "longmemeval-m": "recall_any@5",
+    "locomo": "recall_frac@10",
+}
+
+
+def ranking_metric(primary: str) -> str:
+    """The R@1 that goes with a primary metric (same recall definition, k = 1)."""
+    return primary.split("@")[0] + "@1"
 
 
 def _dir_size(path: Path) -> int:
@@ -39,6 +52,29 @@ def _dir_size(path: Path) -> int:
     return total
 
 
+def load_for_resume(path: Path) -> list[dict]:
+    """Rows of an interrupted run that can be kept.
+
+    Results are flushed once per instance, so every instance except the last one
+    in the file is complete. The last one may have been cut off mid-way (and its
+    final line may be partial), so its rows are dropped and it is run again.
+    The file is rewritten with only the kept rows before appending.
+    """
+    rows: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            break  # a partial final line
+    if rows:
+        last = rows[-1]["instance"]
+        rows = [r for r in rows if r["instance"] != last]
+    tmp = path.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    tmp.replace(path)
+    return rows
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--system", required=True)
@@ -49,27 +85,49 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--skip", type=int, default=0)
     ap.add_argument("--ks", default="1,3,5,10,20")
     ap.add_argument("--tag", default="", help="label appended to the output file name")
+    ap.add_argument("--split", default="dev", choices=["dev", "test", "all"],
+                    help="question split (default dev); test and all need --release-gate")
+    ap.add_argument("--release-gate", action="store_true",
+                    help="allow the held-out test split; use only for release-gate runs")
+    ap.add_argument("--resume", default="", metavar="JSONL",
+                    help="continue an interrupted run: keep its finished instances, run the rest,\n"
+                         "append to the same file (use the same --system/--dataset/--split)")
     args = ap.parse_args(argv)
+    if args.split != "dev" and not args.release_gate:
+        ap.error(f"--split {args.split} includes held-out test questions; "
+                 "tune on dev, and pass --release-gate only for a release-gate run")
 
-    ks = [int(x) for x in args.ks.split(",")]
+    ks = sorted({1, *(int(x) for x in args.ks.split(","))})  # R@1 is always reported
     kmax = max(ks)
     system = make_system(args.system)
     loader = DATASETS[args.dataset]
-    instances = loader(granularity=args.granularity, limit=args.limit, skip=args.skip)
+    ids = splits.ids_for(args.dataset, args.split)
+    instances = loader(granularity=args.granularity, limit=args.limit, skip=args.skip, ids=ids)
 
     out_dir = RESULTS / f"{args.dataset}-{args.granularity}"
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safe = re.sub(r"[^\w.=-]+", "_", system.name)
-    out_path = out_dir / f"{safe}{('-' + args.tag) if args.tag else ''}-{stamp}.jsonl"
+    out_path = out_dir / f"{safe}{('-' + args.tag) if args.tag else ''}-{args.split}-{stamp}.jsonl"
+
+    kept: list[dict] = []
+    if args.resume:
+        out_path = Path(args.resume)
+        kept = load_for_resume(out_path)
+        finished = {r["instance"] for r in kept}
+        if ids is not None and not finished <= ids:
+            ap.error(f"{out_path} holds instances outside the {args.split} split")
+        instances = (i for i in instances if i.id not in finished)
+        print(f"resuming {out_path.name}: {len(finished)} instances kept", flush=True)
 
     proc = psutil.Process(os.getpid())
     rss_peak = proc.memory_info().rss
     ingest_secs, ingest_docs, query_ms, disk_bytes = 0.0, 0, [], []
-    per_query: list[dict] = []
+    per_query: list[dict] = list(kept)
     t_start = time.perf_counter()
 
-    with out_path.open("w", encoding="utf-8") as f:
+    n_inst = 0
+    with out_path.open("a" if args.resume else "w", encoding="utf-8") as f:
         for n_inst, inst in enumerate(instances, 1):
             work = Path(tempfile.mkdtemp(prefix="rrbench_"))
             try:
@@ -91,6 +149,7 @@ def main(argv: list[str] | None = None) -> None:
                            "latency_ms": round(query_ms[-1], 3), **s}
                     per_query.append(rec)
                     f.write(json.dumps(rec) + "\n")
+                f.flush()  # an interruption loses at most the current instance
                 rss_peak = max(rss_peak, proc.memory_info().rss)
             finally:
                 system.close()
@@ -100,21 +159,28 @@ def main(argv: list[str] | None = None) -> None:
                   f"running {PRIMARY[args.dataset]}={done:.3f}", flush=True)
 
     summary = summarize(per_query, ks)
+    all_ms = [r["latency_ms"] for r in per_query]
     summary.update(
         system=system.config(),
         dataset=args.dataset,
         granularity=args.granularity,
-        instances=n_inst if per_query else 0,
+        split=args.split,
+        instances=len({r["instance"] for r in per_query}),
+        resumed_instances=len({r["instance"] for r in kept}),
         queries=len(per_query),
         primary_metric=PRIMARY[args.dataset],
         primary=summary["overall"].get(PRIMARY[args.dataset]),
+        r1_metric=ranking_metric(PRIMARY[args.dataset]),
+        r1=summary["overall"].get(ranking_metric(PRIMARY[args.dataset])),
+        mrr=summary["overall"].get("mrr"),
         perf={
             "wall_s": round(time.perf_counter() - t_start, 2),
             "ingest_s": round(ingest_secs, 2),
             "ingest_docs_per_s": round(ingest_docs / ingest_secs, 1) if ingest_secs else None,
-            "query_ms_p50": round(metrics.percentile(query_ms, 50), 2),
-            "query_ms_p95": round(metrics.percentile(query_ms, 95), 2),
-            "query_ms_p99": round(metrics.percentile(query_ms, 99), 2),
+            # Latency covers every query in the file, including ones kept from a resumed run.
+            "query_ms_p50": round(metrics.percentile(all_ms, 50), 2),
+            "query_ms_p95": round(metrics.percentile(all_ms, 95), 2),
+            "query_ms_p99": round(metrics.percentile(all_ms, 99), 2),
             "rss_peak_mb": round(rss_peak / 2**20, 1),
             "store_bytes_median": sorted(disk_bytes)[len(disk_bytes) // 2] if disk_bytes else 0,
         },
@@ -141,12 +207,16 @@ def summarize(rows: list[dict], ks: list[int]) -> dict:
 
 def print_summary(s: dict, ks: list[int]) -> None:
     o = s["overall"]
-    print(f"\n== {s['system']['name']} on {s['dataset']} ({s['granularity']}), "
+    if not s["queries"]:
+        print(f"\n== {s['system']['name']} on {s['dataset']}: no queries matched")
+        return
+    print(f"\n== {s['system']['name']} on {s['dataset']} ({s['granularity']}, {s['split']} split), "
           f"{s['queries']} queries ==")
     for k in ks:
         print(f"  @{k:<3} any={o[f'recall_any@{k}']:.3f}  frac={o[f'recall_frac@{k}']:.3f}  "
               f"all={o[f'recall_all@{k}']:.3f}  ndcg={o[f'ndcg@{k}']:.3f}")
-    print(f"  mrr={o['mrr']:.3f}   PRIMARY {s['primary_metric']} = {s['primary']:.4f}")
+    print(f"  PRIMARY {s['primary_metric']} = {s['primary']:.4f}   "
+          f"{s['r1_metric']} = {s['r1']:.4f}   MRR = {s['mrr']:.4f}")
     p = s["perf"]
     print(f"  query p50/p95/p99 = {p['query_ms_p50']}/{p['query_ms_p95']}/{p['query_ms_p99']} ms;"
           f" ingest {p['ingest_docs_per_s']} docs/s; peak RSS {p['rss_peak_mb']} MB;"

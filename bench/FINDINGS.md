@@ -63,6 +63,26 @@ Takeaway for RecallRealm: systems that need an LLM to write memory are slow,
 costly and fragile on consumer hardware with local models; Graphiti is not
 usable at all in that setting. RecallRealm's write path stays LLM-free.
 
+## LongMemEval-M (dev split, session level)
+
+Added in #2. About 476 sessions per question instead of about 50; same 500 question ids as
+LongMemEval-S, so the same dev/test split (251 dev questions).
+
+| System | n | R@5 | R@1 | MRR | search p95 | notes |
+|---|---|---|---|---|---|---|
+| Plain RAG (MiniLM) | 251 | 82.1% | 53.8% | 0.668 | 77 ms | on the S dev split: R@5 96.4%, R@1 81.3% |
+| MemPalace 3.12.0 | 25 | 96.0% | 88.0% | 0.920 | 77 ms | **not representative**, see below |
+
+- M is much harder than S: plain RAG loses 14 pts R@5 and 28 pts R@1. Weakest categories:
+  single-session-preference (R@5 60%), temporal-reasoning (73%), single-session-user (77%).
+- The MemPalace row only shows that M runs end to end. `--limit 25` takes the first 25 dev
+  questions in file order, and the file is grouped by question type, so all 25 are
+  single-session-assistant. On those 25, MemPalace and plain RAG are tied question for
+  question (paired difference 0). A full MemPalace run on M dev takes about 2 hours
+  (~30 s per question, 20 sessions/s ingest, 523 MB peak RSS, 11.6 MB store per question).
+- The plain RAG run was stopped at 154 questions for a restart and resumed; the joined file
+  covers exactly the 251 dev questions. `rrbench.run --resume` now does this directly.
+
 ## Next
 
 - Remaining screening: bge-base (+BM25, +chunk=800, +rerankers).

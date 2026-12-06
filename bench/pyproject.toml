@@ -7,6 +7,7 @@ dependencies = [
     "numpy>=1.26",
     "fastembed>=0.9",
     "psutil>=5.9",
+    "ijson>=3.3",
 ]
 
 [project.optional-dependencies]
@@ -32,6 +33,11 @@ conflicts = [
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
 
 [tool.ruff]
 line-length = 100

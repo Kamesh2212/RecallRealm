@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Iterator
 
 
 @dataclass
@@ -50,6 +51,27 @@ class Instance:
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 
+def _select(items: Iterable[dict], key: str, ids: set[str] | None, skip: int, limit: int):
+    """Keep items whose `key` is in `ids` (all if None), then apply skip and limit."""
+    n = 0
+    for i, item in enumerate(x for x in items if ids is None or x[key] in ids):
+        if i < skip:
+            continue
+        if limit and n >= limit:
+            return
+        n += 1
+        yield item
+
+
+def _json_array(path: Path) -> Iterator[dict]:
+    """Stream the items of a top-level JSON array. LongMemEval-M is several GB, too
+    large to load at once, so it is parsed incrementally."""
+    import ijson
+
+    with open(path, "rb") as f:
+        yield from ijson.items(f, "item", use_float=True)
+
+
 # --------------------------------------------------------------------------- LongMemEval
 
 
@@ -59,18 +81,19 @@ def longmemeval(
     roles: str = "user",
     limit: int = 0,
     skip: int = 0,
+    ids: set[str] | None = None,
+    dataset: str = "longmemeval",
 ) -> Iterator[Instance]:
-    """LongMemEval-S (cleaned). Gold = answer session ids.
+    """LongMemEval (cleaned), S by default; M via `path`. Gold = answer session ids.
 
     granularity: "session" (one doc per session) or "turn" (one doc per turn).
     roles: "user" (only user turns, as the published MemPalace runs do) or "all".
+    ids: question ids to keep (a split); None keeps all. Applied before skip/limit.
     """
-    path = path or DATA_DIR / "longmemeval_s_cleaned.json"
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    data = data[skip:]
-    if limit:
-        data = data[:limit]
-    for entry in data:
+    path = Path(path or DATA_DIR / "longmemeval_s_cleaned.json")
+    if not path.exists():
+        raise SystemExit(f"{path} not found; see bench/README.md (Data).")
+    for entry in _select(_json_array(path), "question_id", ids, skip, limit):
         docs: list[Doc] = []
         seen_sids: set[str] = set()
         for sess, sid, date in zip(
@@ -116,7 +139,7 @@ def longmemeval(
             category=entry["question_type"],
             answer=str(entry.get("answer", "")),
         )
-        yield Instance("longmemeval", entry["question_id"], docs, [q])
+        yield Instance(dataset, entry["question_id"], docs, [q])
 
 
 # --------------------------------------------------------------------------- LoCoMo
@@ -140,17 +163,16 @@ def locomo(
     limit: int = 0,
     skip: int = 0,
     skip_categories: tuple[int, ...] = (),
+    ids: set[str] | None = None,
 ) -> Iterator[Instance]:
     """LoCoMo-10. Gold = evidence dialog ids (granularity "dialog") or their sessions.
 
     Text format matches the published MemPalace runs: `Speaker said, "text"`.
+    ids: conversation sample ids to keep (a split); None keeps all.
     """
     path = path or DATA_DIR / "locomo10.json"
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    data = data[skip:]
-    if limit:
-        data = data[:limit]
-    for conv_entry in data:
+    for conv_entry in _select(data, "sample_id", ids, skip, limit):
         conv = conv_entry["conversation"]
         docs: list[Doc] = []
         for n, date, dialogs in _locomo_sessions(conv):
@@ -195,4 +217,11 @@ def locomo(
         yield Instance("locomo", conv_entry["sample_id"], docs, queries)
 
 
-DATASETS = {"longmemeval": longmemeval, "locomo": locomo}
+DATASETS = {
+    "longmemeval": longmemeval,
+    # ~500 sessions per question instead of ~50: harder, and closer to real stores.
+    "longmemeval-m": partial(
+        longmemeval, path=DATA_DIR / "longmemeval_m_cleaned.json", dataset="longmemeval-m"
+    ),
+    "locomo": locomo,
+}

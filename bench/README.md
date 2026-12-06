@@ -7,7 +7,8 @@ significance tests. Step 0 of the roadmap (see `docs/benchmarks/scorecard.md`).
 
 ```
 rrbench/
-  datasets.py        LongMemEval-S and LoCoMo → one Instance/Doc/Query shape
+  datasets.py        LongMemEval-S/M and LoCoMo → one Instance/Doc/Query shape
+  splits.py          fixed dev/test split (splits.json, committed)
   metrics.py         recall_any / recall_frac / recall_all / NDCG / MRR, bootstrap, McNemar
   run.py             run one system on one benchmark → per-query JSONL + summary JSON
   compare.py         paired comparison of runs (baseline first)
@@ -38,7 +39,24 @@ Each competitor has its own virtual environment so dependency trees never mix:
 | File | Source |
 |---|---|
 | `data/longmemeval_s_cleaned.json` | huggingface.co/datasets/xiaowu0162/longmemeval-cleaned |
+| `data/longmemeval_m_cleaned.json` | same repository (2.55 GiB; streamed, never loaded whole) |
 | `data/locomo10.json` | github.com/snap-research/locomo (`data/locomo10.json`) |
+
+## Splits
+
+`splits.json` fixes which questions are **dev** and which are **test**:
+
+- LoCoMo: conversations conv-26, 30, 41, 42, 43 are dev; conv-44, 47, 48, 49, 50 are test.
+- LongMemEval: 251 dev / 249 test questions, stratified by question type and abstention, seed 2212.
+  LongMemEval-S and -M share the same question ids and therefore the same split.
+
+`--limit N` takes the first N questions **in file order**. LongMemEval's file is grouped by question
+type, so a limited run covers only one or two types: use it for smoke tests, never for numbers.
+An interrupted run continues with `--resume <file>.jsonl` (results are flushed per instance).
+
+Every run uses **dev** by default. Tune on dev only. `--split test` (or `all`) is refused unless
+`--release-gate` is passed, and test results must never feed back into tuning. Moving a question
+between splits needs `python -m rrbench.splits build --force` and a reviewed commit.
 
 ## Run
 
@@ -48,16 +66,19 @@ Each competitor has its own virtual environment so dependency trees never mix:
 .venv/Scripts/python -m rrbench.run --system "recipe:embed=bge-small,bm25=1,chunk=1200,rerank=ms-minilm" --dataset longmemeval
 .venv-mem0/Scripts/python -m rrbench.run --system mem0 --dataset locomo --limit 1
 .venv/Scripts/python -m rrbench.compare results/longmemeval-session/A.jsonl results/longmemeval-session/B.jsonl
+.venv/Scripts/python -m rrbench.run --system rag-minilm --dataset locomo --granularity dialog --split test --release-gate
 ```
 
 ## Metrics
 
 Definitions match MemPalace's published runs so numbers line up:
 
-- **LongMemEval R@k** = `recall_any@k`: any gold session among the top k sessions.
+- **LongMemEval R@k** (S and M) = `recall_any@k`: any gold session among the top k sessions.
 - **LoCoMo R@k** = `recall_frac@k`: fraction of gold evidence found in the top k.
 
-Every run also records `recall_all`, NDCG, MRR, query latency p50/p95/p99, ingest rate, peak RSS,
+Summaries and `rrbench.compare` always report the primary metric, its R@1 and MRR, because R@k
+saturates on small haystacks and ranking is where systems differ. Runs from different splits are
+never compared. Every run also records `recall_all`, NDCG, query latency p50/p95/p99, ingest rate, peak RSS,
 store size on disk, LLM calls (for LLM-based systems), and the machine description.
 
 ## Fairness rules
