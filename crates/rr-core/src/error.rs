@@ -33,6 +33,18 @@ pub enum Error {
         /// Newest schema version this engine knows.
         supported: u32,
     },
+    /// Another engine (embedded or daemon) has this store open.
+    #[error(
+        "store is in use by another RecallRealm engine (lock held on {path}); \
+         connect to that engine instead, or close it first"
+    )]
+    StoreLocked {
+        /// The lock file.
+        path: std::path::PathBuf,
+    },
+    /// A configuration that cannot be parsed or has unknown fields.
+    #[error("config: {0}")]
+    Config(#[from] serde_json::Error),
     /// An error from SQLite.
     #[error("store: {0}")]
     Sqlite(#[from] rusqlite::Error),

@@ -1,0 +1,128 @@
+//! The engine API (issue #9): the one interface the harness uses now and the daemon later.
+//! Shaped like the harness's `MemorySystem`: open → ingest → search → delete → close.
+//!
+//! A store directory holds `memory.db` and `memory.lock`. Opening takes an exclusive lock on
+//! `memory.lock` for as long as the engine is open (ADR-0008): a second engine on the same store,
+//! embedded or daemon, fails with [`Error::StoreLocked`] instead of writing next to the first.
+//! The operating system releases the lock if the process dies.
+
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::error::{Error, Result};
+use crate::id::Namespace;
+use crate::store::Store;
+
+/// A document to ingest: the harness's `Doc`.
+#[derive(Debug, Clone, Default)]
+pub struct Document {
+    /// Stable identity of the source within its namespace.
+    pub id: String,
+    /// Full text.
+    pub text: String,
+    /// Event time as given by the source (free text for now; parsed in #11).
+    pub time: String,
+    /// The text's parts (turns), in order.
+    pub parts: Vec<String>,
+    /// Speaker of each part.
+    pub speakers: Vec<String>,
+}
+
+/// One search result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    /// Identity of the source the evidence comes from.
+    pub source: String,
+    /// Score after fusion (and reranking, when on).
+    pub score: f32,
+}
+
+/// An open engine over one store.
+#[derive(Debug)]
+pub struct Engine {
+    store: Store,
+    config: Config,
+    dir: PathBuf,
+    _lock: File,
+}
+
+impl Engine {
+    /// Opens the store in `dir` (created if missing) with `config`.
+    pub fn open(dir: impl AsRef<Path>, config: Config) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)?;
+        let lock_path = dir.join("memory.lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::StoreLocked { path: lock_path });
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let store = Store::open(dir.join("memory.db"))?;
+        tracing::info!(store = %dir.display(), "engine opened");
+        Ok(Self {
+            store,
+            config,
+            dir,
+            _lock: lock,
+        })
+    }
+
+    /// The configuration in use.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The store directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The canonical store.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Ingests documents into `namespace`. Returns how many were accepted.
+    ///
+    /// Stub until the write path lands (#13): validates its input and stores nothing.
+    pub fn ingest(&mut self, namespace: &str, docs: &[Document]) -> Result<usize> {
+        Namespace::new(namespace)?;
+        Ok(docs.len())
+    }
+
+    /// Searches `namespace` for `query`, best first, at most `k` hits. `query_time` is the
+    /// time the question is asked, for relative dates ("last week").
+    ///
+    /// Stub until retrieval lands (#23): returns no hits.
+    pub fn search(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+    ) -> Result<Vec<Hit>> {
+        Namespace::new(namespace)?;
+        let _ = (query, k, query_time);
+        Ok(Vec::new())
+    }
+
+    /// Deletes a source and everything derived from it.
+    ///
+    /// Stub until deletion lands (#15): returns whether anything was deleted (never, yet).
+    pub fn delete(&mut self, namespace: &str, source: &str) -> Result<bool> {
+        Namespace::new(namespace)?;
+        let _ = source;
+        Ok(false)
+    }
+
+    /// Closes the engine and releases the store lock. Dropping it does the same.
+    pub fn close(self) {}
+}
