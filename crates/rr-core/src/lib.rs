@@ -6,6 +6,7 @@
 
 pub mod error;
 pub mod id;
+pub mod store;
 
 pub use error::{Error, Result};
 
