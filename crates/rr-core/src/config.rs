@@ -1,0 +1,118 @@
+//! Engine configuration: every tunable of the retrieval recipe (issue #4), with defaults.
+//!
+//! Serialised as JSON, so the harness and the Python binding can pass partial overrides;
+//! missing fields keep their defaults and unknown fields are refused (a typo must not be
+//! silently ignored in an experiment).
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+
+/// Complete engine configuration.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// How sources are cut into chunks.
+    pub chunking: Chunking,
+    /// Models used for embedding and reranking.
+    pub models: Models,
+    /// Candidate lists, fusion and reranking.
+    pub retrieval: Retrieval,
+}
+
+/// Chunking settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Chunking {
+    /// Target chunk size in characters; chunks break on span (turn) boundaries.
+    pub max_chars: usize,
+    /// Prepend the source date and named speakers to each chunk before embedding.
+    pub headers: bool,
+}
+
+/// Model choices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Models {
+    /// Embedding model name; `None` disables the vector list.
+    pub embedder: Option<String>,
+    /// Cross-encoder reranker; `None` disables reranking.
+    pub reranker: Option<String>,
+    /// Unload models after this many idle seconds (ADR-0008).
+    pub idle_unload_secs: u64,
+}
+
+/// How a document's score is built from its chunk scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Aggregation {
+    /// Best chunk.
+    Max,
+    /// Mean of the best two chunks.
+    Top2,
+}
+
+/// Retrieval settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Retrieval {
+    /// Candidates taken from each list.
+    pub pool: usize,
+    /// RRF constant k in `w / (k + rank)`.
+    pub rrf_k: f32,
+    /// Weight of the vector list.
+    pub w_vector: f32,
+    /// Weight of the BM25 list; 0 turns it off.
+    pub w_bm25: f32,
+    /// Chunk-to-document score aggregation.
+    pub aggregation: Aggregation,
+    /// How many fused results the reranker rescores.
+    pub rerank_depth: usize,
+    /// Token budget for packed results (issue #26).
+    pub budget_tokens: usize,
+}
+
+impl Default for Chunking {
+    fn default() -> Self {
+        Self {
+            max_chars: 800,
+            headers: false,
+        }
+    }
+}
+
+impl Default for Models {
+    fn default() -> Self {
+        Self {
+            embedder: Some("bge-small".into()),
+            reranker: None,
+            idle_unload_secs: 300,
+        }
+    }
+}
+
+impl Default for Retrieval {
+    fn default() -> Self {
+        Self {
+            pool: 50,
+            rrf_k: 60.0,
+            w_vector: 1.0,
+            w_bm25: 1.0,
+            aggregation: Aggregation::Max,
+            rerank_depth: 20,
+            budget_tokens: 2000,
+        }
+    }
+}
+
+impl Config {
+    /// Defaults overridden by a JSON object (possibly partial, possibly empty).
+    pub fn from_json(json: &str) -> Result<Self> {
+        Ok(serde_json::from_str(json)?)
+    }
+
+    /// The full configuration as JSON, for run records.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("config always serialises")
+    }
+}
