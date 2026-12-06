@@ -1,6 +1,6 @@
 //! Source text in the store: blocks written and read through the codec.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::codec::{self, Block, Dictionary};
 use crate::error::{Error, Result};
@@ -45,6 +45,38 @@ pub fn put_text(conn: &Connection, source_id: i64, text: &str, dict: &Dictionary
             b.seq,
             b.byte_start as i64,
             b.byte_end as i64,
+            b.zstd,
+            &b.checksum[..]
+        ])?;
+    }
+    Ok(())
+}
+
+/// Rewrites the tail of a source's text after it grew to `text`: the last stored block is
+/// re-encoded together with the new bytes, so blocks stay near their target size.
+pub fn append_text(conn: &Connection, source_id: i64, text: &str, dict: &Dictionary) -> Result<()> {
+    let last: Option<(u32, i64)> = conn
+        .query_row(
+            "SELECT seq, byte_start FROM source_block WHERE source_id = ?1 ORDER BY seq DESC LIMIT 1",
+            [source_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (seq, from) = last.map_or((0, 0), |(seq, start)| (seq, start as usize));
+    conn.execute(
+        "DELETE FROM source_block WHERE source_id = ?1 AND seq >= ?2",
+        params![source_id, seq],
+    )?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO source_block(source_id, seq, byte_start, byte_end, zstd_blob, checksum)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for b in codec::encode(&text[from..], dict)? {
+        stmt.execute(params![
+            source_id,
+            seq + b.seq,
+            (from + b.byte_start) as i64,
+            (from + b.byte_end) as i64,
             b.zstd,
             &b.checksum[..]
         ])?;

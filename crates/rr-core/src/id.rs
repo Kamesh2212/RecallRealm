@@ -10,6 +10,8 @@ use std::fmt;
 use crate::error::{Error, Result};
 
 const SPAN_CONTEXT: &str = "recallrealm 2026-12 span id";
+const CHUNK_CONTEXT: &str = "recallrealm 2026-12 chunk id";
+const PREFIX_CONTEXT: &str = "recallrealm 2026-12 source prefix";
 const MAX_NAMESPACE_BYTES: usize = 64;
 
 /// A validated namespace name: 1 to 64 bytes of `a-z`, `0-9`, `.`, `_` or `-`.
@@ -102,5 +104,64 @@ impl SpanId {
 impl fmt::Display for SpanId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+/// Content hashes of the prefixes of one source version's text: the hash at `end` covers the
+/// source identity, its version and `text[..end]`. Ids built on them stay the same when the
+/// source grows (an append), differ between versions and never collide across sources.
+pub struct PrefixHasher {
+    hasher: blake3::Hasher,
+    fed: usize,
+}
+
+impl PrefixHasher {
+    /// Starts hashing the source `identity` at `version`.
+    pub fn new(identity: &str, version: u32) -> Self {
+        let mut hasher = blake3::Hasher::new_derive_key(PREFIX_CONTEXT);
+        hasher.update(&(identity.len() as u64).to_le_bytes());
+        hasher.update(identity.as_bytes());
+        hasher.update(&version.to_le_bytes());
+        Self { hasher, fed: 0 }
+    }
+
+    /// Hash of `text[..end]`. Calls must come with non-decreasing `end` over the same text.
+    pub fn at(&mut self, text: &str, end: usize) -> ContentHash {
+        assert!(end >= self.fed, "prefix ends must not decrease");
+        self.hasher.update(&text.as_bytes()[self.fed..end]);
+        self.fed = end;
+        ContentHash(*self.hasher.finalize().as_bytes())
+    }
+}
+
+/// Identifier of a chunk: like a span id, plus the chunker settings that made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ChunkId([u8; 16]);
+
+impl ChunkId {
+    /// Derives the id of the chunk `start..end` made by `chunker` (its `describe()` string).
+    pub fn derive(
+        ns: &Namespace,
+        content: &ContentHash,
+        chunker: &str,
+        start: usize,
+        end: usize,
+    ) -> Self {
+        let mut h = blake3::Hasher::new_derive_key(CHUNK_CONTEXT);
+        h.update(&(ns.as_str().len() as u64).to_le_bytes());
+        h.update(ns.as_str().as_bytes());
+        h.update(content.as_bytes());
+        h.update(&(chunker.len() as u64).to_le_bytes());
+        h.update(chunker.as_bytes());
+        h.update(&(start as u64).to_le_bytes());
+        h.update(&(end as u64).to_le_bytes());
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&h.finalize().as_bytes()[..16]);
+        Self(id)
+    }
+
+    /// The raw 16 bytes, as stored.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
     }
 }
