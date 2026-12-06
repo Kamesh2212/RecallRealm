@@ -96,8 +96,16 @@ pub struct Models {
     pub embedder: Option<String>,
     /// Cross-encoder reranker; `None` disables reranking.
     pub reranker: Option<String>,
-    /// Unload models after this many idle seconds (ADR-0008).
+    /// Unload models after this many idle seconds (ADR-0008); 0 keeps them loaded.
     pub idle_unload_secs: u64,
+    /// Models directory; `None` uses `RR_MODELS_DIR` or the per-user default
+    /// ([`crate::models::models_dir`]).
+    pub dir: Option<String>,
+    /// Fetch a missing model from its pinned revision on first use. Off: models must be
+    /// installed offline first.
+    pub download: bool,
+    /// ONNX Runtime intra-op threads per model; 0 lets the runtime choose.
+    pub threads: usize,
 }
 
 /// How a document's score is built from its chunk scores.
@@ -146,6 +154,9 @@ impl Default for Models {
             embedder: Some("bge-small".into()),
             reranker: None,
             idle_unload_secs: 300,
+            dir: None,
+            download: true,
+            threads: 0,
         }
     }
 }

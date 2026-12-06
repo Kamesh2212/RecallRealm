@@ -53,6 +53,14 @@ pub enum Error {
     /// A configuration that cannot be parsed or has unknown fields.
     #[error("config: {0}")]
     Config(#[from] serde_json::Error),
+    /// A model that is unknown, not installed, fails its checksum or fails to run.
+    #[error("model {model}: {detail}")]
+    Model {
+        /// The model's catalogue name.
+        model: String,
+        /// What went wrong.
+        detail: String,
+    },
     /// Stored data failed a checksum or does not fit together.
     #[error("corrupt store data: {0}")]
     Corrupt(String),

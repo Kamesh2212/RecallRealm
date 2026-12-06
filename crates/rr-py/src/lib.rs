@@ -25,7 +25,7 @@ pyo3::create_exception!(
 fn to_py(e: Error) -> PyErr {
     match e {
         Error::StoreLocked { .. } => StoreLocked::new_err(e.to_string()),
-        Error::Io(_) | Error::Sqlite(_) | Error::NewerSchema { .. } => {
+        Error::Io(_) | Error::Sqlite(_) | Error::NewerSchema { .. } | Error::Model { .. } => {
             PyRuntimeError::new_err(e.to_string())
         }
         _ => PyValueError::new_err(e.to_string()),

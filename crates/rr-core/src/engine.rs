@@ -13,6 +13,7 @@ use crate::codec::Dictionary;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::id::Namespace;
+use crate::models::{self, Embedder, EmbedderOptions};
 use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
 use crate::redact;
 use crate::store::Store;
@@ -48,6 +49,7 @@ pub struct Hit {
 pub struct Engine {
     store: Store,
     config: Config,
+    embedder: Option<(Embedder, i64)>,
     dir: PathBuf,
     _lock: File,
 }
@@ -71,10 +73,37 @@ impl Engine {
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
         let store = Store::open(dir.join("memory.db"))?;
+        let embedder = match &config.models.embedder {
+            Some(name) => {
+                let spec = models::embedder_spec(name).ok_or_else(|| Error::Model {
+                    model: name.clone(),
+                    detail: format!(
+                        "not in the catalogue (known: {})",
+                        models::CATALOGUE
+                            .iter()
+                            .map(|m| m.name)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                })?;
+                let id = models::register(store.conn(), spec)?;
+                let m = &config.models;
+                let opts = EmbedderOptions {
+                    models_dir: models::models_dir(m.dir.as_deref()),
+                    allow_download: m.download,
+                    threads: m.threads,
+                    idle_unload: (m.idle_unload_secs > 0)
+                        .then(|| std::time::Duration::from_secs(m.idle_unload_secs)),
+                };
+                Some((Embedder::new(spec, opts), id))
+            }
+            None => None,
+        };
         tracing::info!(store = %dir.display(), "engine opened");
         Ok(Self {
             store,
             config,
+            embedder,
             dir,
             _lock: lock,
         })
@@ -83,6 +112,12 @@ impl Engine {
     /// The configuration in use.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The configured embedder and its id in the store's model registry, if any. The model
+    /// loads on first use and unloads after `models.idle_unload_secs` unused.
+    pub fn embedder(&self) -> Option<(&Embedder, i64)> {
+        self.embedder.as_ref().map(|(e, id)| (e, *id))
     }
 
     /// The store directory.
