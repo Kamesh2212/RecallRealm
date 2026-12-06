@@ -12,6 +12,7 @@ rrbench/
   metrics.py         recall_any / recall_frac / recall_all / NDCG / MRR, bootstrap, McNemar
   run.py             run one system on one benchmark → per-query JSONL + summary JSON
   compare.py         paired comparison of runs (baseline first)
+  corpus.py          seeded scale corpora (10k / 100k / 1M chunks) for latency, disk, RAM
   systems/
     base.py          MemorySystem interface: open → ingest → search → close
     recipe.py        plain-RAG baselines and RecallRealm retrieval prototypes
@@ -39,6 +40,25 @@ adapters were removed after one measurement round (see FINDINGS.md).
 | `data/longmemeval_s_cleaned.json` | huggingface.co/datasets/xiaowu0162/longmemeval-cleaned |
 | `data/longmemeval_m_cleaned.json` | same repository (2.55 GiB; streamed, never loaded whole) |
 | `data/locomo10.json` | github.com/snap-research/locomo (`data/locomo10.json`) |
+
+## Scale corpora
+
+`python scripts/build_corpora.py` writes `data/corpora/corpus-{10k,100k,1m}/` (`sources.jsonl`,
+`queries.jsonl`, `manifest.json`) from LongMemEval-M, LoCoMo and the source of pinned packages in
+`.venv` (install with `uv sync --extra mempalace`). Same seed and inputs give byte-identical files;
+the manifest records input digests and output sha256. One chunk is a nominal 800 characters.
+
+| Corpus | Sources | Code | Recombined | Build |
+|---|---|---|---|---|
+| 10k | 742 | 17% | 0% | 17 s |
+| 100k | 7,488 | 15% | 0% | 21 s |
+| 1M | 72,616 | 4% | 29% | 28 s |
+
+Namespaces ns-0 … ns-7 halve in size (50% of chunks down to 0.4%), plus ns-tiny with 40 chunks.
+`queries.jsonl` holds 1,000 known-item queries (a sentence from one source with one word
+dropped), spread evenly over namespaces, for recall@100 of approximate vs exact search. Public
+text runs out at about 680k chunks, so 29% of the 1M corpus is recombined sessions (turns
+reused from other sessions, flagged `synthetic`).
 
 ## Splits
 
