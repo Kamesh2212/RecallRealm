@@ -26,6 +26,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0004_redaction.sql"),
     include_str!("migrations/0005_job_runner.sql"),
     include_str!("migrations/0006_keyword.sql"),
+    include_str!("migrations/0007_keyword_seq.sql"),
 ];
 
 /// The schema version this engine writes.

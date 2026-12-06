@@ -93,10 +93,13 @@ pub fn index_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
     let len_content = toks.iter().filter(|t| !is_stop(t)).count() as i64;
     conn.prepare_cached("INSERT INTO kw(rowid, body) VALUES (?1, ?2)")?
         .execute(params![rowid, toks.join(" ")])?;
+    let seq: i64 = conn
+        .prepare_cached("UPDATE kw_gen SET seq = seq + 1 WHERE id = 1 RETURNING seq")?
+        .query_row([], |r| r.get(0))?;
     conn.prepare_cached(
-        "INSERT INTO kw_doc(rowid, namespace, len, len_content) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO kw_doc(rowid, namespace, len, len_content, seq) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
-    .execute(params![rowid, ns, len, len_content])?;
+    .execute(params![rowid, ns, len, len_content, seq])?;
     conn.prepare_cached(
         "INSERT INTO kw_stat(namespace, docs, len, len_content) VALUES (?1, 1, ?2, ?3)
          ON CONFLICT(namespace) DO UPDATE SET
@@ -135,7 +138,87 @@ pub fn unindex_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
     .execute(params![ns, len, len_content])?;
     conn.prepare_cached("DELETE FROM kw_stat WHERE namespace = ?1 AND docs <= 0")?
         .execute([&ns])?;
+    conn.prepare_cached("UPDATE kw_gen SET removed = removed + 1 WHERE id = 1")?
+        .execute([])?;
     Ok(true)
+}
+
+/// An indexed chunk's namespace (0 when not indexed) and token counts.
+#[derive(Debug, Clone, Copy, Default)]
+struct Doc {
+    ns: u32,
+    len: u32,
+    len_content: u32,
+}
+
+/// Every indexed chunk's namespace and lengths, held in memory so a search reads postings
+/// alone instead of joining each occurrence with `kw_doc`. [`DocTable::refresh`] loads what was
+/// added since the last refresh (`kw_doc.seq`), and everything again after a removal.
+#[derive(Debug, Default)]
+pub struct DocTable {
+    loaded: bool,
+    seq: i64,
+    removed: i64,
+    names: HashMap<String, u32>,
+    /// By chunk rowid.
+    rows: Vec<Doc>,
+    /// Score accumulator by chunk rowid, all zero between searches, and the rowids it touched.
+    acc: Vec<f64>,
+    touched: Vec<i64>,
+}
+
+impl DocTable {
+    /// An empty table; the first refresh loads it.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Brings the table up to date with the store.
+    pub fn refresh(&mut self, conn: &Connection) -> Result<()> {
+        // Read the counters first: rows written after this are loaded again next time, which
+        // is harmless, and a removal after it forces a full reload.
+        let (seq, removed): (i64, i64) = conn
+            .prepare_cached("SELECT seq, removed FROM kw_gen WHERE id = 1")?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if self.loaded && seq == self.seq && removed == self.removed {
+            return Ok(());
+        }
+        let full = !self.loaded || removed != self.removed;
+        if full {
+            self.rows.clear();
+        }
+        let mut st = conn.prepare_cached(
+            "SELECT rowid, namespace, len, len_content FROM kw_doc WHERE seq > ?1",
+        )?;
+        let mut rows = st.query([if full { -1 } else { self.seq }])?;
+        while let Some(r) = rows.next()? {
+            let rowid = usize::try_from(r.get::<_, i64>(0)?).unwrap_or(0);
+            let name: String = r.get(1)?;
+            let next = self.names.len() as u32 + 1;
+            let ns = *self.names.entry(name).or_insert(next);
+            if rowid >= self.rows.len() {
+                self.rows.resize(rowid + 1, Doc::default());
+            }
+            self.rows[rowid] = Doc {
+                ns,
+                len: r.get(2)?,
+                len_content: r.get(3)?,
+            };
+        }
+        self.seq = seq;
+        self.removed = removed;
+        self.loaded = true;
+        Ok(())
+    }
+}
+
+/// The entry of chunk `rowid` (the default, namespace 0, when not indexed).
+fn get(rows: &[Doc], rowid: i64) -> Doc {
+    usize::try_from(rowid)
+        .ok()
+        .and_then(|i| rows.get(i))
+        .copied()
+        .unwrap_or_default()
 }
 
 /// BM25 inverse document frequency (the reference recipe's form, always positive).
@@ -144,9 +227,22 @@ fn idf(docs: f64, df: f64) -> f64 {
 }
 
 /// The best `k` chunks of namespace `ns` for `query` by BM25, as (chunk rowid, score), best
-/// first; ties go to the lower rowid.
+/// first; ties go to the lower rowid. Loads a [`DocTable`] for this one search: callers that
+/// search repeatedly keep one and use [`search_with`].
 pub fn search(
     conn: &Connection,
+    ns: &str,
+    query: &str,
+    k: usize,
+    p: &config::Keyword,
+) -> Result<Vec<(i64, f64)>> {
+    search_with(conn, &mut DocTable::new(), ns, query, k, p)
+}
+
+/// [`search`] with a [`DocTable`] kept between searches (refreshed here).
+pub fn search_with(
+    conn: &Connection,
+    table: &mut DocTable,
     ns: &str,
     query: &str,
     k: usize,
@@ -171,35 +267,64 @@ pub fn search(
         .collect();
     terms.sort();
     terms.dedup();
-    let dl_col = if p.stop_words {
-        "d.len_content"
-    } else {
-        "d.len"
+    table.refresh(conn)?;
+    let Some(&ns_id) = table.names.get(ns) else {
+        return Ok(Vec::new());
     };
-    let mut postings = conn.prepare_cached(&format!(
-        "SELECT i.doc, count(*), {dl_col} FROM kw_instance i JOIN kw_doc d ON d.rowid = i.doc
-         WHERE i.term = ?1 AND d.namespace = ?2 GROUP BY i.doc"
-    ))?;
-    let mut scores: HashMap<i64, f64> = HashMap::new();
+    // One row per occurrence, from the postings alone; grouped into (doc, tf) here.
+    let mut postings = conn.prepare_cached("SELECT doc FROM kw_instance WHERE term = ?1")?;
+    let mut occ: Vec<i64> = Vec::new();
+    let mut hits: Vec<(i64, f64, f64)> = Vec::new();
+    let DocTable {
+        rows: doc_rows,
+        acc,
+        touched,
+        ..
+    } = table;
+    acc.resize(doc_rows.len(), 0.0);
+    // A search that failed part-way left its scores behind.
+    for &d in touched.iter() {
+        acc[d as usize] = 0.0;
+    }
+    touched.clear();
     for t in &terms {
-        let rows: Vec<(i64, i64, i64)> = postings
-            .query_map(params![t, ns], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        if rows.is_empty() {
+        occ.clear();
+        let mut rows = postings.query([t])?;
+        while let Some(r) = rows.next()? {
+            occ.push(r.get(0)?);
+        }
+        if !occ.is_sorted() {
+            occ.sort_unstable();
+        }
+        hits.clear();
+        for run in occ.chunk_by(|a, b| a == b) {
+            let d = get(doc_rows, run[0]);
+            if d.ns == ns_id {
+                let dl = if p.stop_words { d.len_content } else { d.len };
+                hits.push((run[0], run.len() as f64, f64::from(dl)));
+            }
+        }
+        if hits.is_empty() {
             continue;
         }
-        let w = idf(docs as f64, rows.len() as f64);
-        for (doc, f, dl) in rows {
-            let f = f as f64;
-            let norm = p.k1 * (1.0 - p.b + p.b * dl as f64 / avg);
-            *scores.entry(doc).or_default() += w * f * (p.k1 + 1.0) / (f + norm);
+        let w = idf(docs as f64, hits.len() as f64);
+        for &(doc, f, dl) in &hits {
+            let norm = p.k1 * (1.0 - p.b + p.b * dl / avg);
+            let slot = &mut acc[doc as usize];
+            if *slot == 0.0 {
+                touched.push(doc);
+            }
+            *slot += w * f * (p.k1 + 1.0) / (f + norm);
         }
     }
+    let scores: Vec<(i64, f64)> = touched
+        .iter()
+        .map(|&d| (d, std::mem::take(&mut acc[d as usize])))
+        .collect();
     Ok(top_k(scores, k))
 }
 
-fn top_k(scores: HashMap<i64, f64>, k: usize) -> Vec<(i64, f64)> {
-    let mut v: Vec<(i64, f64)> = scores.into_iter().collect();
+fn top_k(mut v: Vec<(i64, f64)>, k: usize) -> Vec<(i64, f64)> {
     let by = |a: &(i64, f64), b: &(i64, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
     if v.len() > k && k > 0 {
         v.select_nth_unstable_by(k - 1, by);

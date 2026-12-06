@@ -300,6 +300,51 @@ fn the_index_follows_appends_and_rewrites() {
         .unwrap();
 }
 
+/// The engine keeps the per-chunk table between searches; after appends, rewrites (removals)
+/// and writes to another namespace it still answers exactly as a freshly loaded table does.
+#[test]
+fn kept_doc_table_follows_every_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
+    let words = corpus(30, 8);
+    let p = Keyword::default();
+    let queries = ["w0 w3", "w1", "w7 w12 w40", "the w2"];
+    let check = |eng: &Engine| {
+        for ns in ["a", "b"] {
+            for q in queries {
+                let kept = eng.keyword_search(ns, q, 20).unwrap();
+                let fresh = keyword::search(eng.store().conn(), ns, q, 20, &p).unwrap();
+                assert_eq!(kept, fresh, "{ns} {q}");
+            }
+        }
+    };
+    check(&eng);
+    for n in 1..=words.len() {
+        let d = Document {
+            id: "t".into(),
+            parts: words[..n].to_vec(),
+            ..Default::default()
+        };
+        eng.ingest("a", &[d]).unwrap();
+        eng.ingest("b", &[doc(&format!("b{n}"), &words[n - 1])])
+            .unwrap();
+        if n % 4 == 0 {
+            eng.run_jobs().unwrap();
+            check(&eng);
+        }
+    }
+    let d = Document {
+        id: "t".into(),
+        parts: words[10..].to_vec(),
+        ..Default::default()
+    };
+    eng.ingest("a", &[d]).unwrap();
+    eng.run_jobs().unwrap();
+    check(&eng);
+    assert!(!eng.keyword_search("a", "w0 w1 w2", 5).unwrap().is_empty());
+    assert!(eng.keyword_search("nobody", "w0", 5).unwrap().is_empty());
+}
+
 #[test]
 fn code_substring_search() {
     let dir = tempfile::tempdir().unwrap();
@@ -524,7 +569,6 @@ fn keyword_scale_100k() {
     let t = std::time::Instant::now();
     let s = eng.run_jobs().unwrap();
     let index = t.elapsed();
-    let c = eng.store().conn();
     let mut rng = Lcg(11);
     let mut times = Vec::new();
     for _ in 0..300 {
@@ -535,7 +579,7 @@ fn keyword_scale_100k() {
             words.push(format!("w{}", rng.next(top)));
         }
         let t = std::time::Instant::now();
-        keyword::search(c, "a", &words.join(" "), 50, &Keyword::default()).unwrap();
+        eng.keyword_search("a", &words.join(" "), 50).unwrap();
         times.push(t.elapsed());
     }
     times.sort();
