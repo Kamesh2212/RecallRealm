@@ -103,6 +103,34 @@ pub fn iso8601(s: &str) -> Option<i64> {
     Some(ms(y, mo, da, h, mi, sec, frac_ms)? - offset_min * 60_000)
 }
 
+/// Calendar date of a day count since 1970-01-01 (inverse of `days_from_civil`).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+
+/// `2023/05/30 (Tue) 23:40` (UTC), the LongMemEval style, for chunk headers.
+pub fn format_date(ms: i64) -> Option<String> {
+    let days = ms.div_euclid(86_400_000);
+    let mins = ms.rem_euclid(86_400_000) / 60_000;
+    let (y, m, d) = civil_from_days(days);
+    let wd = WEEKDAYS[days.rem_euclid(7) as usize];
+    Some(format!(
+        "{y:04}/{m:02}/{d:02} ({wd}) {:02}:{:02}",
+        mins / 60,
+        mins % 60
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +153,13 @@ mod tests {
             Some(1_796_505_124_894)
         );
         assert_eq!(iso8601("1970-01-01T00:00:00Z"), Some(0));
+        for s in [
+            "2023/05/30 (Tue) 23:40",
+            "2024/02/29 (Thu) 00:05",
+            "1969/12/31 (Wed) 12:00",
+        ] {
+            assert_eq!(format_date(longmemeval(s).unwrap()).as_deref(), Some(s));
+        }
         for bad in [
             "",
             "yesterday",

@@ -28,6 +28,19 @@ pub struct Chunking {
     pub max_chars: usize,
     /// Prepend the source date and named speakers to each chunk before embedding.
     pub headers: bool,
+    /// Pieces from the end of a chunk repeated at the start of the next (0 = none).
+    pub overlap: usize,
+}
+
+impl Chunking {
+    /// The chunker these settings describe.
+    pub fn chunker(&self) -> crate::chunk::Chunker {
+        crate::chunk::Chunker {
+            max: self.max_chars,
+            overlap: self.overlap,
+            measure: crate::chunk::Chars,
+        }
+    }
 }
 
 /// Model choices.
@@ -77,6 +90,7 @@ impl Default for Chunking {
         Self {
             max_chars: 800,
             headers: false,
+            overlap: 0,
         }
     }
 }
