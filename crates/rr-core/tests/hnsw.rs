@@ -365,6 +365,17 @@ fn kill_during_indexing_catches_up() {
         "only the rows above the mark"
     );
     assert_eq!((after.len, after.high_water), (2800, file_hw));
+    // The recovered index answers like exact search: each stored vector finds itself first.
+    let v = eng.vectors().unwrap();
+    for i in (0..1300).step_by(13) {
+        let q = fake_vector(&format!(
+            "Document {i} of the b series, about topic {}.",
+            i * 7
+        ));
+        let (hits, route) = v.search_routed(&q, 10, None).unwrap();
+        assert_eq!(route, Route::Hnsw);
+        assert_eq!(hits[0], v.file().search(&q, 1, None).unwrap()[0]);
+    }
 }
 
 // ---- routing (Vectors::search) ----
@@ -475,5 +486,245 @@ fn search_never_returns_removed_or_unindexed_rows() {
                 "an unindexed row is still found"
             );
         }
+    }
+}
+
+// ---- deletion ----
+
+fn victim_doc(parts: usize) -> Document {
+    let parts: Vec<String> = (0..parts)
+        .map(|i| format!("Victim turn {i} mentions secret thing {}.", i * 13))
+        .collect();
+    Document {
+        id: "victim".into(),
+        text: parts.join("\n\n"),
+        speakers: (0..parts.len())
+            .map(|i| if i % 2 == 0 { "user" } else { "assistant" }.into())
+            .collect(),
+        parts,
+        ..Document::default()
+    }
+}
+
+fn del_config(models: &Path) -> Config {
+    let mut c = config(models, 50, 200);
+    c.chunking.max_chars = 120;
+    c
+}
+
+fn index_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "rri"))
+        .collect()
+}
+
+fn victim_rowids(eng: &Engine) -> Vec<i64> {
+    eng.store()
+        .conn()
+        .prepare(
+            "SELECT c.rowid FROM chunk c JOIN source s ON s.id = c.source_id
+             WHERE s.identity = 'victim'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// 16-byte windows of the int8 codes the index would hold for the vectors of `rowids`.
+fn code_windows(eng: &Engine, rowids: &[i64]) -> Vec<Vec<u8>> {
+    let v = eng.vectors().unwrap();
+    let mut out = Vec::new();
+    for &r in rowids {
+        let (_, vec) = v.file().get(r).unwrap();
+        let codes: Vec<u8> = vec.iter().map(|x| (x * 127.0) as i8 as u8).collect();
+        for at in [0, 64, 128, 256] {
+            out.push(codes[at..at + 16].to_vec());
+        }
+    }
+    out
+}
+
+fn count_found(dir: &Path, wins: &[Vec<u8>]) -> usize {
+    let mut n = 0;
+    for f in std::fs::read_dir(dir).unwrap() {
+        let path = f.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("hnsw-") || name.starts_with("memory.db") {
+            let bytes = std::fs::read(&path).unwrap();
+            n += wins
+                .iter()
+                .filter(|w| bytes.windows(16).any(|b| b == &w[..]))
+                .count();
+        }
+    }
+    n
+}
+
+#[test]
+fn delete_drops_the_index_file_and_search_stays_exact() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut eng = Engine::open(dir.path(), del_config(models.path())).unwrap();
+    eng.ingest("ns", &docs("f", 0..600)).unwrap();
+    eng.ingest("ns", &[victim_doc(40)]).unwrap();
+    eng.run_jobs_with(&Fake).unwrap();
+    drop(eng);
+
+    let mut eng = Engine::open(dir.path(), del_config(models.path())).unwrap();
+    let victims = victim_rowids(&eng);
+    assert!(victims.len() >= 3, "{} victim chunks", victims.len());
+    let wins = code_windows(&eng, &victims);
+    let qs: Vec<Vec<f32>> = victims
+        .iter()
+        .map(|&r| eng.vectors().unwrap().file().get(r).unwrap().1)
+        .collect();
+    let live = eng.vectors().unwrap().file().len();
+    assert_eq!(eng.vectors().unwrap().index_stats().len, live);
+    assert_eq!(index_files(dir.path()).len(), 1);
+    assert_eq!(
+        count_found(dir.path(), &wins),
+        wins.len(),
+        "the scan sees the codes"
+    );
+
+    assert!(eng.delete("ns", "victim").unwrap());
+    assert!(
+        index_files(dir.path()).is_empty(),
+        "no index file survives a deletion"
+    );
+    assert_eq!(count_found(dir.path(), &wins), 0, "no trace of the codes");
+    {
+        let v = eng.vectors().unwrap();
+        assert_eq!(v.index_stats().len, 0);
+        for q in &qs {
+            let (hits, route) = v.search_routed(q, 20, None).unwrap();
+            assert_eq!(route, Route::Exact);
+            assert!(hits.iter().all(|h| !victims.contains(&h.rowid)));
+            assert_eq!(hits, v.file().search(q, 20, None).unwrap());
+        }
+    }
+    // The next catch-up rebuilds the index from the purged vector file, without the victims.
+    eng.run_jobs_with(&Fake).unwrap();
+    let v = eng.vectors().unwrap();
+    let stats = v.index_stats();
+    assert_eq!(stats.len, v.file().len());
+    assert_eq!(stats.len, live - victims.len());
+    for q in &qs {
+        let (hits, route) = v.search_routed(q, 20, None).unwrap();
+        assert_eq!(route, Route::Hnsw);
+        assert!(hits.iter().all(|h| !victims.contains(&h.rowid)));
+    }
+    drop(v);
+    drop(eng);
+    assert_eq!(index_files(dir.path()).len(), 1, "saved again on close");
+    assert_eq!(count_found(dir.path(), &wins), 0);
+}
+
+#[test]
+fn delete_leftover_drops_index_on_open() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut eng = Engine::open(dir.path(), del_config(models.path())).unwrap();
+    eng.ingest("ns", &docs("f", 0..600)).unwrap();
+    eng.ingest("ns", &[victim_doc(40)]).unwrap();
+    eng.run_jobs_with(&Fake).unwrap();
+    let wins = code_windows(&eng, &victim_rowids(&eng));
+    drop(eng);
+    assert_eq!(index_files(dir.path()).len(), 1);
+    assert_eq!(
+        count_found(dir.path(), &wins),
+        wins.len(),
+        "the scan sees the codes"
+    );
+
+    // The deletion commits, then the process dies before the derived files are cleaned.
+    let store = Store::open(dir.path().join("memory.db")).unwrap();
+    let d = rr_core::store::delete::delete_source(store.conn(), "ns", "victim").unwrap();
+    assert!(d.found);
+    drop(store);
+
+    let eng = Engine::open(dir.path(), del_config(models.path())).unwrap();
+    assert!(index_files(dir.path()).is_empty());
+    assert_eq!(eng.vectors().unwrap().index_stats().len, 0);
+    assert_eq!(count_found(dir.path(), &wins), 0);
+}
+
+// ---- a damaged index costs speed, never correctness ----
+
+struct Counting<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Encoder for Counting<'_> {
+    fn dim(&self) -> usize {
+        DIM
+    }
+    fn encode(&self, texts: &[&str]) -> rr_core::Result<Vec<Vec<f32>>> {
+        self.0
+            .fetch_add(texts.len(), std::sync::atomic::Ordering::SeqCst);
+        Fake.encode(texts)
+    }
+}
+
+#[test]
+fn corrupt_truncated_or_wrong_model_file_is_rebuilt() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let cfg = || config(models.path(), 50, 200);
+    let mut eng = Engine::open(dir.path(), cfg()).unwrap();
+    eng.ingest("ns", &docs("f", 0..600)).unwrap();
+    eng.run_jobs_with(&Fake).unwrap();
+    let model = eng.vectors().unwrap().model_id();
+    let live = eng.vectors().unwrap().file().len();
+    drop(eng);
+    let path = Hnsw::path(dir.path(), model);
+    let good = std::fs::read(&path).unwrap();
+
+    // An index built for another model, under this model's name.
+    let other = {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE index_state (name TEXT PRIMARY KEY, high_water INTEGER, updated_at INTEGER);",
+        )
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = Hnsw::new(DIM).unwrap();
+        h.add(&[(1, 0, fake_vector("x").as_slice())], Some(1))
+            .unwrap();
+        h.save(&conn, tmp.path(), model + 100).unwrap();
+        std::fs::read(Hnsw::path(tmp.path(), model + 100)).unwrap()
+    };
+    let mut flipped = good.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0xff;
+    let cases = [
+        ("flipped byte", flipped),
+        ("truncated", good[..good.len() / 3].to_vec()),
+        ("wrong model", other),
+        ("garbage", vec![7u8; 100]),
+    ];
+    for (name, bytes) in cases {
+        std::fs::write(&path, &bytes).unwrap();
+        let mut eng = Engine::open(dir.path(), cfg()).unwrap();
+        {
+            let v = eng.vectors().unwrap();
+            let s = v.index_stats();
+            assert_eq!((s.len, s.high_water), (0, 0), "{name}: dropped on open");
+            for i in (0..live).step_by(97) {
+                let q = fake_vector(&format!(
+                    "Document {i} of the f series, about topic {}.",
+                    i * 7
+                ));
+                let (hits, route) = v.search_routed(&q, 10, None).unwrap();
+                assert_eq!(route, Route::Exact, "{name}");
+                assert_eq!(hits, v.file().search(&q, 10, None).unwrap(), "{name}");
+            }
+        }
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        eng.run_jobs_with(&Counting(&calls)).unwrap();
+        assert_eq!(calls.into_inner(), 0, "{name}: nothing is re-embedded");
+        assert_eq!(eng.vectors().unwrap().index_stats().len, live, "{name}");
+        drop(eng);
+        let back = Hnsw::load(&path, model, DIM).unwrap().expect("rewritten");
+        assert_eq!(back.len(), live, "{name}: the file is rewritten");
     }
 }

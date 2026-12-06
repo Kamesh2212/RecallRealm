@@ -109,7 +109,8 @@ pub fn clear_pending(conn: &Connection, chunks: &[i64]) -> Result<()> {
 }
 
 /// Purges `chunks` from every vector file in `dir` except `skip` (the engine's own, which it
-/// purges through its open handle), and from the SQLite vector copy of any model. Needs no
+/// purges through its open handle), and from the SQLite vector copy of any model. Deletes every
+/// HNSW index file and resets their marks. Needs no
 /// encoder, so a deletion can finish without an embedder.
 pub fn purge_vectors(
     conn: &Connection,
@@ -122,7 +123,17 @@ pub fn purge_vectors(
         if path.extension().is_some_and(|e| e == "rrv") && Some(path.as_path()) != skip {
             vectors::purge_file(&path, chunks)?;
         }
+        // An HNSW index keeps the codes of removed vectors in its buffer, so it cannot survive a
+        // deletion: it is rebuilt from the (purged) vector file by the next catch-up.
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        if name.is_some_and(|n| n.ends_with(".rri") || n.ends_with(".rri.tmp")) {
+            std::fs::remove_file(&path)?;
+        }
     }
+    conn.execute(
+        "UPDATE index_state SET high_water = 0 WHERE name LIKE 'hnsw-%'",
+        [],
+    )?;
     let has_copy = conn
         .query_row(
             "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'vector'",
