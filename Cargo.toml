@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/rr-core", "crates/rr-py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/Kamesh2212/RecallRealm"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

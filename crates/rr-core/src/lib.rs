@@ -1,0 +1,15 @@
+//! RecallRealm core engine.
+//!
+//! The engine stores sources verbatim and derives everything else from them (see the design,
+//! `docs/design/system-design.md`). This crate is the library; the Python binding (`rr-py`)
+//! and later the daemon, CLI and MCP server are thin layers over it.
+
+pub mod error;
+pub mod id;
+
+pub use error::{Error, Result};
+
+/// The engine version, as built.
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
