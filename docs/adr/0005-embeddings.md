@@ -22,3 +22,8 @@ MemPalace defaults to all-MiniLM-L6-v2 (384 dimensions, English-trained). Newer 
 - Model upgrades are routine and safe.
 - A "fast" and a "quality" profile can coexist.
 - The download is one-time; offline install bundles are possible.
+
+## Implementation notes (issue #17)
+- The catalogue (`rr_core::models`) pins each model to a repository commit and the SHA-256 of every file. Files are written under a temporary name and moved into place only when the checksum matches; a `.verified` manifest spares re-hashing on later loads. Offline install copies from any directory holding the files, including a Hugging Face cache.
+- The first catalogued models are the ONNX exports the harness runs through fastembed (bge-small, bge-base, MiniLM-L6), with the same tokenisation, truncation and pooling, so engine vectors match the recipe's.
+- ONNX Runtime allows one environment per process, ever. The engine builds it once, with telemetry off, and shares it; unloading a model drops its session only, so idle memory after an unload is the runtime itself (about 35 MiB RSS).
