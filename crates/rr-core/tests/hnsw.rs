@@ -54,7 +54,8 @@ fn fill(path: &std::path::Path, vecs: &[Vec<f32>]) -> VectorFile {
             .enumerate()
             .map(|(j, v)| ((i * 4096 + j + 1) as i64, 0, v.as_slice()))
             .collect();
-        file.add(&items, None).unwrap();
+        let mark = items.last().map(|i| i.0);
+        file.add(&items, mark).unwrap();
     }
     file
 }
@@ -154,4 +155,79 @@ fn failure_paths() {
     assert!(file.search(&vecs[0][..8], 5, None).is_err());
     // rescore drops rowids the file does not hold.
     assert!(rescore(&file, &vecs[0], &[9999], 5).is_empty());
+}
+
+fn state_db() -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE index_state (name TEXT PRIMARY KEY, high_water INTEGER NOT NULL DEFAULT 0,
+                                   updated_at INTEGER NOT NULL);",
+    )
+    .unwrap();
+    conn
+}
+
+#[test]
+fn save_and_open_round_trip_with_the_lower_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = state_db();
+    let vecs = clustered(300, 3, 32, 5);
+    let file = fill(&dir.path().join("v.rrv"), &vecs);
+    let mut h = build(&file);
+    assert_eq!(h.high_water(), 300);
+    assert!(h.unsaved() > 0);
+    h.save(&conn, dir.path(), 1).unwrap();
+    assert_eq!(h.unsaved(), 0);
+    assert!(!Hnsw::path(dir.path(), 1).with_extension("rri.tmp").exists());
+    assert_eq!(Hnsw::stored_mark(&conn, 1).unwrap(), 300);
+
+    let back = Hnsw::open(&conn, dir.path(), 1, 32).unwrap();
+    assert_eq!((back.len(), back.high_water()), (300, 300));
+    let q = &vecs[10];
+    assert_eq!(
+        back.candidates(q, 5, |_| true).unwrap(),
+        h.candidates(q, 5, |_| true).unwrap()
+    );
+
+    // SQLite behind the file: the lower mark wins, and the rows stay (replaying them is harmless).
+    Hnsw::store_mark(&conn, 1, 120).unwrap();
+    let behind = Hnsw::open(&conn, dir.path(), 1, 32).unwrap();
+    assert_eq!((behind.len(), behind.high_water()), (300, 120));
+}
+
+#[test]
+fn damaged_or_foreign_index_files_are_dropped_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = state_db();
+    let vecs = clustered(300, 3, 32, 6);
+    let file = fill(&dir.path().join("v.rrv"), &vecs);
+    let mut h = build(&file);
+    let path = Hnsw::path(dir.path(), 1);
+    h.save(&conn, dir.path(), 1).unwrap();
+    let good = std::fs::read(&path).unwrap();
+
+    let mut flipped = good.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0xff;
+    let mut bad_magic = good.clone();
+    bad_magic[0] ^= 1;
+    let cases: Vec<(&str, Vec<u8>, i64, usize)> = vec![
+        ("flipped body byte", flipped, 1, 32),
+        ("bad magic", bad_magic, 1, 32),
+        ("truncated", good[..good.len() / 2].to_vec(), 1, 32),
+        ("shorter than a header", good[..10].to_vec(), 1, 32),
+        ("empty", Vec::new(), 1, 32),
+        ("other model", good.clone(), 2, 32),
+        ("other dimension", good.clone(), 1, 64),
+    ];
+    for (name, bytes, model, dim) in cases {
+        let p = Hnsw::path(dir.path(), model);
+        std::fs::write(&p, &bytes).unwrap();
+        let h = Hnsw::open(&conn, dir.path(), model, dim).unwrap();
+        assert_eq!((h.len(), h.high_water()), (0, 0), "{name}");
+        assert!(!p.exists(), "{name}: the bad file is deleted");
+    }
+    // A missing file is simply an empty index.
+    let none = Hnsw::open(&conn, dir.path(), 1, 32).unwrap();
+    assert_eq!(none.len(), 0);
 }
