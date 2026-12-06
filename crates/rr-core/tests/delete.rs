@@ -120,6 +120,36 @@ fn leaks(dir: &Path, wins: &BTreeSet<Vec<u8>>) -> Vec<String> {
     out
 }
 
+/// Sample 16-byte windows of the f16 bytes of the vectors of `rowids`: what a scan for a
+/// deleted chunk's embedding looks for.
+fn vector_windows(eng: &Engine, rowids: &BTreeSet<i64>) -> BTreeSet<Vec<u8>> {
+    let v = eng.vectors().unwrap();
+    let mut out = BTreeSet::new();
+    for (r, _, vals) in v.file().iter() {
+        if rowids.contains(&r) {
+            let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+            for at in [0, 64, 128, 256, 512] {
+                out.insert(bytes[at..at + 16].to_vec());
+            }
+        }
+    }
+    out
+}
+
+fn found_in_rrv(dir: &Path, wins: &BTreeSet<Vec<u8>>) -> usize {
+    let mut n = 0;
+    for f in store_files(dir) {
+        if f.extension().is_some_and(|e| e == "rrv") {
+            let bytes = std::fs::read(&f).unwrap();
+            n += wins
+                .iter()
+                .filter(|w| bytes.windows(16).any(|b| b == &w[..]))
+                .count();
+        }
+    }
+    n
+}
+
 fn count(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }
@@ -171,6 +201,19 @@ fn assert_consistent(eng: &Engine) {
     assert!(report.is_ok(), "{:?}", report.findings);
 }
 
+fn victim_chunks(eng: &Engine, identity: &str) -> BTreeSet<i64> {
+    eng.store()
+        .conn()
+        .prepare(
+            "SELECT c.rowid FROM chunk c JOIN source s ON s.id = c.source_id WHERE s.identity = ?1",
+        )
+        .unwrap()
+        .query_map([identity], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
 fn keyword_rowids(eng: &Engine, word: &str) -> Vec<i64> {
     eng.keyword_search("personal", word, 50)
         .unwrap()
@@ -198,8 +241,14 @@ fn deleting_a_source_leaves_no_trace_in_any_file() {
         let before = keyword_rowids(&eng, &vwords[0]);
         assert!(!before.is_empty());
 
+        let victim_rows: BTreeSet<i64> = victim_chunks(&eng, "victim");
+        let vwins = vector_windows(&eng, &victim_rows);
+        assert!(!vwins.is_empty());
+        assert_eq!(found_in_rrv(dir.path(), &vwins), vwins.len());
+
         assert!(eng.delete("personal", "victim").unwrap());
         assert!(!eng.delete("personal", "victim").unwrap());
+        assert_eq!(found_in_rrv(dir.path(), &vwins), 0, "vector bytes remain");
 
         assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
         let conn = eng.store().conn();
@@ -305,6 +354,8 @@ fn deleting_right_after_an_append_leaves_nothing_behind() {
         let (small, _) = convo("live", "live", 2);
         eng.ingest("personal", &[small]).unwrap();
         eng.run_jobs_with(&Fake).unwrap();
+        let old_wins = vector_windows(&eng, &victim_chunks(&eng, "live"));
+        assert_eq!(found_in_rrv(dir.path(), &old_wins), old_wins.len());
         // Append: the old tail chunk is replaced and its `unindex` job is still queued.
         let (big, words) = convo("live", "live", 9);
         eng.ingest("personal", &[big]).unwrap();
@@ -321,6 +372,8 @@ fn deleting_right_after_an_append_leaves_nothing_behind() {
         let mut needles = words;
         needles.push(key("live"));
         assert_eq!(leaks(dir.path(), &windows(&needles)), Vec::<String>::new());
+        // Even the vectors of the replaced chunk, still in the file as dead records.
+        assert_eq!(found_in_rrv(dir.path(), &old_wins), 0);
         eng.run_jobs_with(&Fake).unwrap();
         assert_consistent(&eng);
         assert!(vector_rowids(&eng).is_empty());
@@ -384,17 +437,73 @@ fn a_removal_cut_short_by_a_crash_is_finished_on_open() {
 }
 
 #[test]
-fn deleting_without_an_embedder_works_and_waits_for_the_vectors() {
+fn deleting_without_an_embedder_purges_the_vector_files_too() {
+    both(|copy| {
+        let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        let (a, words) = convo("a", "a", 6);
+        let (b, bwords) = convo("b", "b", 6);
+        eng.ingest("personal", &[a, b]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        let wins = vector_windows(&eng, &victim_chunks(&eng, "a"));
+        let kept = vector_windows(&eng, &victim_chunks(&eng, "b"));
+        assert_eq!(found_in_rrv(dir.path(), &wins), wins.len());
+        drop(eng);
+
+        let mut c = Config::default();
+        c.models.embedder = None;
+        let mut eng = Engine::open(dir.path(), c).unwrap();
+        assert!(eng.delete("personal", "a").unwrap());
+        assert!(keyword_rowids(&eng, &words[0]).is_empty());
+        assert!(!keyword_rowids(&eng, &bwords[0]).is_empty());
+        assert_eq!(leaks(dir.path(), &windows(&words)), Vec::<String>::new());
+        assert_eq!(found_in_rrv(dir.path(), &wins), 0);
+        assert_eq!(found_in_rrv(dir.path(), &kept), kept.len());
+        let conn = eng.store().conn();
+        assert_eq!(
+            count(conn, "SELECT count(*) FROM pending_vector_removal"),
+            0
+        );
+        if copy {
+            let n = count(conn, "SELECT count(*) FROM vector");
+            assert_eq!(n, victim_chunks_n(conn));
+        }
+        assert!(!eng.delete("personal", "a").unwrap());
+        assert!(eng.store().doctor().unwrap().is_ok());
+        drop(eng);
+
+        // The embedder comes back and finds the other source's vectors intact.
+        let eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        assert_consistent(&eng);
+    });
+}
+
+fn victim_chunks_n(conn: &Connection) -> i64 {
+    count(conn, "SELECT count(*) FROM chunk")
+}
+
+#[test]
+fn a_source_without_chunks_is_still_scrubbed() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Config::default();
     c.models.embedder = None;
     let mut eng = Engine::open(dir.path(), c).unwrap();
-    let (a, words) = convo("a", "a", 6);
-    eng.ingest("personal", &[a]).unwrap();
-    eng.run_jobs().unwrap();
-    assert!(eng.delete("personal", "a").unwrap());
-    assert!(keyword_rowids(&eng, &words[0]).is_empty());
-    assert_eq!(leaks(dir.path(), &windows(&words)), Vec::<String>::new());
-    assert!(!eng.delete("personal", "a").unwrap());
-    assert!(eng.store().doctor().unwrap().is_ok());
+    let marker = word("empty", 0);
+    let doc = Document {
+        id: "blank".into(),
+        text: format!("my note {marker}"),
+        ..Default::default()
+    };
+    eng.ingest("personal", &[doc]).unwrap();
+    // No ingest path yields a chunkless source, so cut the chunks away (and their jobs).
+    let conn = eng.store().conn();
+    conn.execute_batch("DELETE FROM job; DELETE FROM chunk;")
+        .unwrap();
+    assert_eq!(count(conn, "SELECT count(*) FROM source"), 1);
+    assert_eq!(count(conn, "SELECT count(*) FROM chunk"), 0);
+    // The text is in the WAL until the deletion scrubs it.
+    assert!(!leaks(dir.path(), &windows(std::slice::from_ref(&marker))).is_empty());
+    assert!(eng.delete("personal", "blank").unwrap());
+    assert_eq!(count(eng.store().conn(), "SELECT count(*) FROM source"), 0);
+    assert_eq!(leaks(dir.path(), &windows(&[marker])), Vec::<String>::new());
 }

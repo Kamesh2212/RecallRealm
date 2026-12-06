@@ -10,11 +10,14 @@
 //! text stays in free pages, tombstoned index leaves or the log (`secure_delete` zeroes the
 //! pages the delete frees).
 
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::ingest::JOB_UNINDEX;
 use crate::error::Result;
 use crate::keyword;
+use crate::vectors;
 
 /// What a deletion removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -101,6 +104,38 @@ pub fn clear_pending(conn: &Connection, chunks: &[i64]) -> Result<()> {
     let mut st = conn.prepare_cached("DELETE FROM pending_vector_removal WHERE chunk = ?1")?;
     for &c in chunks {
         st.execute([c])?;
+    }
+    Ok(())
+}
+
+/// Purges `chunks` from every vector file in `dir` except `skip` (the engine's own, which it
+/// purges through its open handle), and from the SQLite vector copy of any model. Needs no
+/// encoder, so a deletion can finish without an embedder.
+pub fn purge_vectors(
+    conn: &Connection,
+    dir: &Path,
+    skip: Option<&Path>,
+    chunks: &[i64],
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "rrv") && Some(path.as_path()) != skip {
+            vectors::purge_file(&path, chunks)?;
+        }
+    }
+    let has_copy = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'vector'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_copy {
+        let mut del = conn.prepare_cached("DELETE FROM vector WHERE chunk = ?1")?;
+        for &c in chunks {
+            del.execute([c])?;
+        }
     }
     Ok(())
 }

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-pub use file::{FREE, VectorFile};
+pub use file::{FREE, VectorFile, purge_file};
 pub use index::{Filter, Hit, Int8Index, VectorIndex, dot};
 
 use crate::codec::Dictionary;
@@ -295,6 +295,20 @@ impl Vectors {
     /// Removes the vectors of chunks `rowids` (from both copies); idempotent.
     pub fn remove(&mut self, conn: &Connection, rowids: &[i64]) -> Result<usize> {
         let n = self.file.remove(rowids)?;
+        if self.sqlite_copy {
+            let mut del =
+                conn.prepare_cached("DELETE FROM vector WHERE model = ?1 AND chunk = ?2")?;
+            for &r in rowids {
+                del.execute(params![self.model_id, r])?;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Like [`Vectors::remove`], and rewrites the vector file without any trace of the removed
+    /// (or any earlier) vectors, for deletion.
+    pub fn purge(&mut self, conn: &Connection, rowids: &[i64]) -> Result<usize> {
+        let n = self.file.purge(rowids)?;
         if self.sqlite_copy {
             let mut del =
                 conn.prepare_cached("DELETE FROM vector WHERE model = ?1 AND chunk = ?2")?;
