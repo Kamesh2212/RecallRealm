@@ -23,6 +23,7 @@ tracing = "0.1.44"
 ureq = "3.6.0"
 unicode-normalization = "0.1"
 zstd = "0.14.5"
+usearch = "2.26.6"
 
 [dev-dependencies]
 half = "2"
