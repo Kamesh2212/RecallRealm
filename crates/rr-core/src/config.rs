@@ -27,11 +27,32 @@ pub struct Config {
 }
 
 /// Vector storage (ADR-0003). The vector file next to the store is always kept.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VectorStorage {
     /// Also keep an f16 copy in SQLite, so a lost vector file is rebuilt without the model.
     pub sqlite_copy: bool,
+    /// Fewest live vectors for which the HNSW index is built and used (below it, exact search
+    /// is fast enough and there is no index file).
+    pub hnsw_min: usize,
+    /// A filter keeping less than this share of the live vectors is answered by exact search.
+    pub exact_share: f64,
+    /// Candidates the HNSW search asks for per result wanted, before f16 rescoring.
+    pub hnsw_oversample: usize,
+    /// Save the HNSW index after this many unsaved additions (and on close).
+    pub hnsw_save_every: usize,
+}
+
+impl Default for VectorStorage {
+    fn default() -> Self {
+        Self {
+            sqlite_copy: false,
+            hnsw_min: 20_000,
+            exact_share: 0.05,
+            hnsw_oversample: 16,
+            hnsw_save_every: 10_000,
+        }
+    }
 }
 
 /// BM25 settings (ADR-0004). The defaults match the reference recipe.

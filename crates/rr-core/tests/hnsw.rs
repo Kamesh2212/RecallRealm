@@ -1,6 +1,9 @@
 //! HNSW index tests (issue #21).
 
-use rr_core::vectors::{Hnsw, VectorFile, VectorIndex, rescore};
+use std::path::Path;
+
+use rr_core::vectors::{Encoder, Hnsw, VectorFile, VectorIndex, rescore};
+use rr_core::{Config, Document, Engine};
 
 const DIM: usize = 384;
 /// Candidates asked of the index per result wanted (tuned on the clustered synthetic set).
@@ -230,4 +233,135 @@ fn damaged_or_foreign_index_files_are_dropped_on_open() {
     // A missing file is simply an empty index.
     let none = Hnsw::open(&conn, dir.path(), 1, 32).unwrap();
     assert_eq!(none.len(), 0);
+}
+
+// ---- engine-level tests (a fake encoder stands in for the model) ----
+
+struct Fake;
+
+fn fake_vector(text: &str) -> Vec<f32> {
+    let mut xof = blake3::Hasher::new().update(text.as_bytes()).finalize_xof();
+    let mut b = [0u8; 2];
+    let v: Vec<f32> = (0..DIM)
+        .map(|_| {
+            xof.fill(&mut b);
+            f32::from(i16::from_le_bytes(b)) / 32768.0
+        })
+        .collect();
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    v.iter().map(|x| x / n).collect()
+}
+
+impl Encoder for Fake {
+    fn dim(&self) -> usize {
+        DIM
+    }
+    fn encode(&self, texts: &[&str]) -> rr_core::Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|t| fake_vector(t)).collect())
+    }
+}
+
+/// A config with a small HNSW threshold and save cadence, and no model download.
+fn config(models: &Path, hnsw_min: usize, save_every: usize) -> Config {
+    let mut c = Config::default();
+    c.models.dir = Some(models.to_string_lossy().into_owned());
+    c.models.download = false;
+    c.vectors.hnsw_min = hnsw_min;
+    c.vectors.hnsw_save_every = save_every;
+    c
+}
+
+fn docs(tag: &str, range: std::ops::Range<usize>) -> Vec<Document> {
+    range
+        .map(|i| Document {
+            id: format!("{tag}-{i}"),
+            text: format!("Document {i} of the {tag} series, about topic {}.", i * 7),
+            ..Document::default()
+        })
+        .collect()
+}
+
+#[test]
+fn kill_child() {
+    // Run only as the child of `kill_during_indexing_catches_up`.
+    let (Ok(dir), Ok(models), Ok(marker)) = (
+        std::env::var("RR_KILL_DIR"),
+        std::env::var("RR_KILL_MODELS"),
+        std::env::var("RR_KILL_MARKER"),
+    ) else {
+        return;
+    };
+    let mut eng = Engine::open(&dir, config(Path::new(&models), 100, 500)).unwrap();
+    eng.ingest("ns", &docs("b", 0..1300)).unwrap();
+    let mut v = eng.vectors().unwrap();
+    v.catch_up(eng.store().conn(), &Fake).unwrap();
+    let conn = eng.store().conn();
+    v.index_catch_up_with(conn, &mut |done| {
+        if done >= 1000 {
+            std::fs::write(&marker, b"x").unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn kill_during_indexing_catches_up() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let marker = dir.path().join("paused");
+    let before;
+    {
+        let mut eng = Engine::open(dir.path(), config(models.path(), 100, 500)).unwrap();
+        eng.ingest("ns", &docs("a", 0..1500)).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        let v = eng.vectors().unwrap();
+        before = v.index_stats();
+        assert_eq!((before.len, before.added_since_open), (1500, 1500));
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "kill_child", "--nocapture"])
+        .env("RR_KILL_DIR", dir.path())
+        .env("RR_KILL_MODELS", models.path())
+        .env("RR_KILL_MARKER", &marker)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // The child has saved after its second batch and is parked; wait for that, never for a time.
+    while !marker.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the child exited before pausing"
+        );
+        std::thread::yield_now();
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let mut eng = Engine::open(dir.path(), config(models.path(), 100, 500)).unwrap();
+    let (file_hw, file_len, opened) = {
+        let v = eng.vectors().unwrap();
+        (v.file().high_water(), v.file().len(), v.index_stats())
+    };
+    assert_eq!(file_len, 2800);
+    // Reopened from the saved file: the 1500 + 1000 rows it held, at the mark it was saved at.
+    assert_eq!(opened.len, 2500);
+    assert!(opened.high_water > before.high_water && opened.high_water < file_hw);
+    let above = eng
+        .vectors()
+        .unwrap()
+        .file()
+        .iter()
+        .filter(|r| r.0 > opened.high_water)
+        .count();
+    assert_eq!(above, 300);
+    eng.run_jobs_with(&Fake).unwrap();
+    let after = eng.vectors().unwrap().index_stats();
+    assert_eq!(
+        after.added_since_open, above,
+        "only the rows above the mark"
+    );
+    assert_eq!((after.len, after.high_water), (2800, file_hw));
 }

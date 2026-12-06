@@ -22,6 +22,8 @@ mod index;
 
 use std::path::{Path, PathBuf};
 
+use half::slice::HalfFloatSliceExt;
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 pub use file::{FREE, VectorFile, purge_file};
@@ -29,6 +31,7 @@ pub use hnsw::{Hnsw, rescore};
 pub use index::{Filter, Hit, Int8Index, VectorIndex, dot};
 
 use crate::codec::Dictionary;
+use crate::config::VectorStorage;
 use crate::error::{Error, Result};
 use crate::models::Embedder;
 use crate::store::{now_ms, text};
@@ -120,6 +123,24 @@ pub struct Vectors {
     file: VectorFile,
     model_id: i64,
     sqlite_copy: bool,
+    dir: PathBuf,
+    hnsw: Hnsw,
+    cfg: VectorStorage,
+    /// Rows the HNSW index has absorbed by catch-up since this was opened.
+    index_added: usize,
+}
+
+/// What the HNSW index holds and has done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexStats {
+    /// Vectors in the index.
+    pub len: usize,
+    /// The highest chunk rowid the index has absorbed.
+    pub high_water: i64,
+    /// Rows catch-up has added since the store was opened.
+    pub added_since_open: usize,
+    /// Additions and removals not yet saved.
+    pub unsaved: usize,
 }
 
 impl Vectors {
@@ -137,7 +158,7 @@ impl Vectors {
         dir: &Path,
         model_id: i64,
         dim: usize,
-        sqlite_copy: bool,
+        cfg: &VectorStorage,
     ) -> Result<Self> {
         let path = Self::path(dir, model_id);
         let file = match VectorFile::open(&path, model_id, dim) {
@@ -150,15 +171,25 @@ impl Vectors {
             }
             Err(e) => return Err(e),
         };
+        let sqlite_copy = cfg.sqlite_copy;
         let mut v = Self {
             file,
             model_id,
             sqlite_copy,
+            dir: dir.to_path_buf(),
+            hnsw: Hnsw::open(conn, dir, model_id, dim)?,
+            cfg: cfg.clone(),
+            index_added: 0,
         };
         if sqlite_copy {
             ensure_table(conn)?;
         }
         v.reconcile(conn)?;
+        if v.hnsw.high_water() > v.file.high_water() {
+            // The index is ahead of the vector file (the file was lost or rebuilt): it cannot be
+            // trusted to hold what the file will hold, so it starts over.
+            v.drop_index(conn)?;
+        }
         Ok(v)
     }
 
@@ -294,9 +325,10 @@ impl Vectors {
         }
     }
 
-    /// Removes the vectors of chunks `rowids` (from both copies); idempotent.
+    /// Removes the vectors of chunks `rowids` (from both copies and the HNSW index); idempotent.
     pub fn remove(&mut self, conn: &Connection, rowids: &[i64]) -> Result<usize> {
         let n = self.file.remove(rowids)?;
+        self.hnsw.remove(rowids)?;
         if self.sqlite_copy {
             let mut del =
                 conn.prepare_cached("DELETE FROM vector WHERE model = ?1 AND chunk = ?2")?;
@@ -311,6 +343,9 @@ impl Vectors {
     /// (or any earlier) vectors, for deletion.
     pub fn purge(&mut self, conn: &Connection, rowids: &[i64]) -> Result<usize> {
         let n = self.file.purge(rowids)?;
+        // The index keeps the codes of removed vectors in its buffer: it goes, and is rebuilt
+        // from the vector file by the next catch-up.
+        self.drop_index(conn)?;
         if self.sqlite_copy {
             let mut del =
                 conn.prepare_cached("DELETE FROM vector WHERE model = ?1 AND chunk = ?2")?;
@@ -319,6 +354,81 @@ impl Vectors {
             }
         }
         Ok(n)
+    }
+
+    /// Forgets the HNSW index: empties it, deletes its file and resets its mark. Search is exact
+    /// until [`Vectors::index_catch_up`] has rebuilt it.
+    pub fn drop_index(&mut self, conn: &Connection) -> Result<()> {
+        self.hnsw.clear()?;
+        hnsw::remove_if_exists(&Hnsw::path(&self.dir, self.model_id))?;
+        Hnsw::store_mark(conn, self.model_id, 0)
+    }
+
+    /// Adds every vector above the HNSW index's mark to it (no embedding), saving as often as
+    /// `vectors.hnsw_save_every` says; returns how many were added. Does nothing while the store
+    /// has fewer than `vectors.hnsw_min` vectors. Safe to interrupt at any point.
+    pub fn index_catch_up(&mut self, conn: &Connection) -> Result<usize> {
+        self.index_catch_up_with(conn, &mut |_| {})
+    }
+
+    /// Like [`Vectors::index_catch_up`], calling `after_batch` with the rows added so far after
+    /// each batch (and its save, when one was due). For tests that interrupt the pass.
+    pub fn index_catch_up_with(
+        &mut self,
+        conn: &Connection,
+        after_batch: &mut dyn FnMut(usize),
+    ) -> Result<usize> {
+        if self.file.len() < self.cfg.hnsw_min {
+            return Ok(0);
+        }
+        let mark = self.hnsw.high_water();
+        let target = self.file.high_water();
+        let mut rows: Vec<(i64, u64, &[half::f16])> =
+            self.file.iter().filter(|r| r.0 > mark).collect();
+        rows.sort_unstable_by_key(|r| r.0);
+        let batch = self.cfg.hnsw_save_every.max(1);
+        let mut done = 0;
+        let mut buf = Vec::new();
+        for part in rows.chunks(batch) {
+            buf.clear();
+            buf.resize(part.len() * self.file.dim(), 0f32);
+            for (row, (_, _, h)) in buf.chunks_exact_mut(self.file.dim()).zip(part) {
+                h.convert_to_f32_slice(row);
+            }
+            let items: Vec<(i64, u64, &[f32])> = part
+                .iter()
+                .zip(buf.chunks_exact(self.file.dim()))
+                .map(|(&(r, t, _), v)| (r, t, v))
+                .collect();
+            let last = part.last().map(|r| r.0);
+            self.hnsw.add(&items, last)?;
+            done += part.len();
+            self.index_added += part.len();
+            if self.hnsw.unsaved() >= self.cfg.hnsw_save_every {
+                self.hnsw.save(conn, &self.dir, self.model_id)?;
+            }
+            after_batch(done);
+        }
+        self.hnsw.set_high_water(target);
+        Ok(done)
+    }
+
+    /// Saves the HNSW index if anything changed since the last save.
+    pub fn save_index(&mut self, conn: &Connection) -> Result<()> {
+        if self.hnsw.unsaved() > 0 && !self.hnsw.is_empty() {
+            self.hnsw.save(conn, &self.dir, self.model_id)?;
+        }
+        Ok(())
+    }
+
+    /// What the HNSW index holds.
+    pub fn index_stats(&self) -> IndexStats {
+        IndexStats {
+            len: self.hnsw.len(),
+            high_water: self.hnsw.high_water(),
+            added_since_open: self.index_added,
+            unsaved: self.hnsw.unsaved(),
+        }
     }
 
     /// The vector file.
