@@ -17,8 +17,6 @@ rrbench/
     recipe.py        plain-RAG baselines and RecallRealm retrieval prototypes
     embed.py         local ONNX embeddings/rerankers (fastembed) + embedding cache
     mempalace_sys.py MemPalace 3.12.0, real code, throwaway palace
-    mem0_sys.py      Mem0 (mem0ai) with a local LLM via Ollama
-    graphiti_sys.py  Graphiti (Zep's engine), embedded store, local LLM via Ollama
 data/                datasets (not in git)
 results/             run outputs (not in git)
 .cache/              models and embedding cache (not in git)
@@ -26,13 +24,13 @@ results/             run outputs (not in git)
 
 ## Environments
 
-Each competitor has its own virtual environment so dependency trees never mix:
-
 | Env | Create | Systems |
 |---|---|---|
 | `.venv` | `uv sync --extra mempalace` | recipes, `mempalace`, `mempalace-raw` |
-| `.venv-mem0` | `UV_PROJECT_ENVIRONMENT=.venv-mem0 uv sync --extra mem0` | `mem0` |
-| `.venv-graphiti` | `UV_PROJECT_ENVIRONMENT=.venv-graphiti uv sync --extra graphiti` | `graphiti` |
+
+No LLM is used anywhere in the harness: RecallRealm is LLM-free, and so is the system it competes
+with (MemPalace). LLM-based memory systems (Mem0, Zep/Graphiti, Letta) are out of scope; their
+adapters were removed after one measurement round (see FINDINGS.md).
 
 ## Data
 
@@ -64,7 +62,6 @@ between splits needs `python -m rrbench.splits build --force` and a reviewed com
 .venv/Scripts/python -m rrbench.run --system rag-minilm --dataset longmemeval
 .venv/Scripts/python -m rrbench.run --system mempalace --dataset locomo --granularity dialog
 .venv/Scripts/python -m rrbench.run --system "recipe:embed=bge-small,bm25=1,chunk=1200,rerank=ms-minilm" --dataset longmemeval
-.venv-mem0/Scripts/python -m rrbench.run --system mem0 --dataset locomo --limit 1
 .venv/Scripts/python -m rrbench.compare results/longmemeval-session/A.jsonl results/longmemeval-session/B.jsonl
 .venv/Scripts/python -m rrbench.run --system rag-minilm --dataset locomo --granularity dialog --split test --release-gate
 ```
@@ -79,15 +76,12 @@ Definitions match MemPalace's published runs so numbers line up:
 Summaries and `rrbench.compare` always report the primary metric, its R@1 and MRR, because R@k
 saturates on small haystacks and ranking is where systems differ. Runs from different splits are
 never compared. Every run also records `recall_all`, NDCG, query latency p50/p95/p99, ingest rate, peak RSS,
-store size on disk, LLM calls (for LLM-based systems), and the machine description.
+store size on disk, and the machine description.
 
 ## Fairness rules
 
-- Same docs, questions and gold for every system. Systems that store derived memories
-  (Mem0 facts, Graphiti edges) are scored by mapping each hit back to the doc it came from;
-  hits that cannot be traced are counted (`untraced_hits`).
-- Competitors run fully locally by default (Ollama for LLMs). Their upstream telemetry
-  (Mem0 and Graphiti both default to PostHog) is switched off by the adapters.
+- Same docs, questions and gold for every system.
+- Every system runs fully locally, with no network calls and no LLM.
 - The recipe embedding cache speeds up repeat runs; use quality numbers from it, and take
   ingest throughput only from cold-cache runs.
 - "Beats" means a significant difference in `rrbench.compare`, not just a higher mean.
