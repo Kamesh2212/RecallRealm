@@ -1,0 +1,11 @@
+---
+source: crates/rr-core/tests/normalise.rs
+expression: render(&out)
+---
+== conv-1/session_1 (Conversation, created_at=Some(1683554160000), 84 bytes)
+[0..51 L1-1 Caroline D1:1 t=Some(1683554160000)] "Hey Mel! I went to a LGBTQ support group yesterday."
+[53..84 L3-3 Melanie D1:2 t=Some(1683554160000)] "That's great — how did it go?"
+== conv-1/session_2 (Conversation, created_at=Some(1683662400000), 26 bytes)
+[0..26 L1-1 Melanie D2:1 t=Some(1683662400000)] "How was the support group?"
+== conv-1/session_10 (Conversation, created_at=Some(1685610000000), 20 bytes)
+[0..20 L1-1 Caroline D10:1 t=Some(1685610000000)] "Ten sorts after two."

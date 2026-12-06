@@ -1,0 +1,10 @@
+---
+source: crates/rr-core/tests/normalise.rs
+expression: render(&all)
+---
+== notes.txt (Document, created_at=None, 162 bytes)
+[0..58 L1-2  t=None] "First paragraph, line one.\nLine two of the same paragraph."
+[65..161 L6-7  t=None] "Second paragraph after blank lines (one holds spaces).\nThird: ünïcödé — and an emoji 🎉."
+== crlf.txt (Document, created_at=None, 48 bytes)
+[0..34 L1-2  t=None] "Windows line\r\nstill same paragraph"
+[38..46 L4-4  t=None] "Next one"

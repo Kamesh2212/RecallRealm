@@ -9,6 +9,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod id;
+pub mod normalise;
 pub mod store;
 
 pub use config::Config;

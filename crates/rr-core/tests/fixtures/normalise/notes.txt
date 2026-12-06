@@ -1,0 +1,7 @@
+First paragraph, line one.
+Line two of the same paragraph.
+
+   
+
+Second paragraph after blank lines (one holds spaces).
+Third: ünïcödé — and an emoji 🎉.
