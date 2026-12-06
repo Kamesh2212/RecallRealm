@@ -42,6 +42,14 @@ pub enum Error {
         /// The lock file.
         path: std::path::PathBuf,
     },
+    /// An input that does not match the format it was given as.
+    #[error("{format} input: {detail}")]
+    Format {
+        /// The format expected.
+        format: String,
+        /// What is wrong.
+        detail: String,
+    },
     /// A configuration that cannot be parsed or has unknown fields.
     #[error("config: {0}")]
     Config(#[from] serde_json::Error),

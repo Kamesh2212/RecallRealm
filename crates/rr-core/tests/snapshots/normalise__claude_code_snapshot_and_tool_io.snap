@@ -1,0 +1,14 @@
+---
+source: crates/rr-core/tests/normalise.rs
+expression: "render(&[plain[0].clone(), tools[0].clone()])"
+---
+== sess-1 (Conversation, created_at=Some(1796505125123), 175 bytes)
+[0..59 L1-2 user u1 t=Some(1796505125123)] "Fix the flaky test in tests/test_kg.py\nIt fails on Windows."
+[61..87 L4-4 assistant a1 t=Some(1796505129000)] "Looking at the test first."
+[89..175 L6-8 assistant a2 t=Some(1796505135500)] "The test uses a temp dir that Windows keeps locked.\n\nFixed by closing the store first."
+== sess-1 (Conversation, created_at=Some(1796505125123), 246 bytes)
+[0..59 L1-2 user u1 t=Some(1796505125123)] "Fix the flaky test in tests/test_kg.py\nIt fails on Windows."
+[61..87 L4-4 assistant a1 t=Some(1796505129000)] "Looking at the test first."
+[89..126 L6-6 tool_use a1 t=Some(1796505129000)] "Read {\"file_path\":\"tests/test_kg.py\"}"
+[128..158 L8-9 tool_result u2 t=Some(1796505130000)] "def test_kg():\n    assert True"
+[160..246 L11-13 assistant a2 t=Some(1796505135500)] "The test uses a temp dir that Windows keeps locked.\n\nFixed by closing the store first."

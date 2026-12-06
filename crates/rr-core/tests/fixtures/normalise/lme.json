@@ -1,0 +1,22 @@
+[
+  {"question_id": "q1", "question_type": "single-session-user", "question": "Where did I move?", "answer": "Lisbon",
+   "question_date": "2023/06/01 (Thu) 09:00",
+   "haystack_session_ids": ["s-a", "s-b"],
+   "haystack_dates": ["2023/05/30 (Tue) 23:40", "2023/05/31 (Wed) 08:15"],
+   "haystack_sessions": [
+     [{"role": "user", "content": "I moved to Lisbon in May.\nThe flat has a \"tiny\" balcony."},
+      {"role": "assistant", "content": "Congratulations on the move!"},
+      {"role": "user", "content": ""}],
+     [{"role": "user", "content": "Caf\u00e9 recommendations near Alfama?", "has_answer": true}]
+   ],
+   "answer_session_ids": ["s-a"]},
+  {"question_id": "q2", "question_type": "multi-session", "question": "?", "answer": "x",
+   "question_date": "2023/06/02 (Fri) 09:00",
+   "haystack_session_ids": ["s-b", "s-c"],
+   "haystack_dates": ["2023/05/31 (Wed) 08:15", "not a date"],
+   "haystack_sessions": [
+     [{"role": "user", "content": "Caf\u00e9 recommendations near Alfama?"}],
+     [{"role": "user", "content": "\ttabs\tand  spaces  kept "}]
+   ],
+   "answer_session_ids": ["s-c"]}
+]

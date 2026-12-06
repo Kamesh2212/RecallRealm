@@ -1,0 +1,11 @@
+---
+source: crates/rr-core/tests/normalise.rs
+expression: render(&out)
+---
+== s-a (Conversation, created_at=Some(1685490000000), 86 bytes)
+[0..56 L1-2 user t=Some(1685490000000)] "I moved to Lisbon in May.\nThe flat has a \"tiny\" balcony."
+[58..86 L4-4 assistant t=Some(1685490000000)] "Congratulations on the move!"
+== s-b (Conversation, created_at=Some(1685520900000), 34 bytes)
+[0..34 L1-1 user t=Some(1685520900000)] "Café recommendations near Alfama?"
+== s-c (Conversation, created_at=None, 24 bytes)
+[0..24 L1-1 user t=None] "\ttabs\tand  spaces  kept "

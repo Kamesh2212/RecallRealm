@@ -18,7 +18,8 @@ pub const MIN_BLOCK: usize = 4 * 1024;
 pub const TARGET_BLOCK: usize = 8 * 1024;
 /// Largest block.
 pub const MAX_BLOCK: usize = 16 * 1024;
-const LEVEL: i32 = 3;
+/// zstd compression level for blocks and raw files.
+pub const LEVEL: i32 = 3;
 
 /// One compressed block of a source's text.
 #[derive(Debug, Clone, PartialEq, Eq)]

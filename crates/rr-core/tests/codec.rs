@@ -114,5 +114,11 @@ fn store_reads_ranges_and_whole_text() {
         text::read_range(c, id, s, e, &Dictionary::None).unwrap(),
         "turn 1500: ünïcödé"
     );
+    assert_eq!(text::read_raw(c, id).unwrap(), None);
+    text::put_raw(c, id, b"{\"raw\": \"file\"}").unwrap();
+    assert_eq!(
+        text::read_raw(c, id).unwrap().as_deref(),
+        Some(&b"{\"raw\": \"file\"}"[..])
+    );
     assert!(store.doctor().unwrap().is_ok());
 }

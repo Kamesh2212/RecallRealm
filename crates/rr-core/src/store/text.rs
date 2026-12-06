@@ -87,3 +87,26 @@ pub fn read_all(conn: &Connection, source_id: i64, dict: &Dictionary) -> Result<
     )?;
     codec::decode_all(&blocks, dict, &sha)
 }
+
+/// Keeps the input file of a source, compressed, for exact export.
+pub fn put_raw(conn: &Connection, source_id: i64, raw: &[u8]) -> Result<()> {
+    let blob = zstd::bulk::compress(raw, codec::LEVEL)?;
+    conn.execute(
+        "INSERT INTO source_raw(source_id, zstd_blob) VALUES (?1, ?2)",
+        params![source_id, blob],
+    )?;
+    Ok(())
+}
+
+/// The input file of a source as given, if it was kept.
+pub fn read_raw(conn: &Connection, source_id: i64) -> Result<Option<Vec<u8>>> {
+    let mut stmt = conn.prepare_cached("SELECT zstd_blob FROM source_raw WHERE source_id = ?1")?;
+    let mut rows = stmt.query([source_id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let blob: Vec<u8> = row.get(0)?;
+    let raw = zstd::stream::decode_all(&blob[..])
+        .map_err(|e| Error::Corrupt(format!("source {source_id} raw blob: {e}")))?;
+    Ok(Some(raw))
+}

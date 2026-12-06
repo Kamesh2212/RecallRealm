@@ -1,0 +1,14 @@
+[{"sample_id": "conv-1",
+  "conversation": {
+    "speaker_a": "Caroline", "speaker_b": "Melanie",
+    "session_2_date_time": "8:00 pm on 9 May, 2023",
+    "session_2": [{"speaker": "Melanie", "dia_id": "D2:1", "text": "How was the support group?"}],
+    "session_1_date_time": "1:56 pm on 8 May, 2023",
+    "session_1": [
+      {"speaker": "Caroline", "dia_id": "D1:1", "text": "Hey Mel! I went to a LGBTQ support group yesterday."},
+      {"speaker": "Melanie", "dia_id": "D1:2", "text": "That's great \u2014 how did it go?", "img_url": ["x"], "blip_caption": "a photo of a cake"}
+    ],
+    "session_10_date_time": "9:00 am on 1 June, 2023",
+    "session_10": [{"speaker": "Caroline", "dia_id": "D10:1", "text": "Ten sorts after two."}]
+  },
+  "qa": []}]

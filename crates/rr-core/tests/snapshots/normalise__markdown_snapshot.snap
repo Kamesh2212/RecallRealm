@@ -1,0 +1,11 @@
+---
+source: crates/rr-core/tests/normalise.rs
+expression: render(&out)
+---
+== readme.md (Document, created_at=None, 246 bytes)
+[0..13 L1-1  t=None] "# RecallRealm"
+[15..72 L3-4  t=None] "Stores what you said, word for word.\nIt never summarises."
+[74..84 L6-6  t=None] "## Example"
+[86..143 L8-12  t=None] "```python\nengine = Engine(\"dir\")\n\nengine.ingest(docs)\n```"
+[145..204 L14-16  t=None] "####### not a heading, seven hashes\n- a list item\n- another"
+[206..244 L18-19  t=None] "~~~\nunterminated fence runs to the end"
