@@ -31,6 +31,8 @@ const HEADER: usize = 32;
 const ADD: u8 = 1;
 const REMOVE: u8 = 2;
 const MARK: u8 = 3;
+/// Owner of a free slot (no chunk rowid is negative).
+pub const FREE: i64 = i64::MIN;
 /// Kind byte, rowid, check.
 const SHORT: usize = 1 + 8 + 4;
 
@@ -49,6 +51,8 @@ pub struct VectorFile {
     /// rowid → (chunker tag, slot in `data`).
     slots: HashMap<i64, (u64, usize)>,
     data: Vec<f16>,
+    /// slot → rowid of the vector in it, or [`FREE`].
+    owner: Vec<i64>,
     free: Vec<usize>,
     high_water: i64,
     /// Records in the file that are no longer live (replaced or removed), for a later compaction.
@@ -75,6 +79,7 @@ impl VectorFile {
             dim,
             slots: HashMap::new(),
             data: Vec::new(),
+            owner: Vec::new(),
             free: Vec::new(),
             high_water: 0,
             dead: 0,
@@ -166,18 +171,20 @@ impl VectorFile {
                 Some(slot) => slot,
                 None => {
                     self.data.extend_from_slice(v);
-                    let slot = self.data.len() / self.dim - 1;
-                    self.slots.insert(rowid, (tag, slot));
+                    self.owner.push(rowid);
+                    self.slots.insert(rowid, (tag, self.owner.len() - 1));
                     return;
                 }
             },
         };
         self.data[slot * self.dim..(slot + 1) * self.dim].copy_from_slice(v);
+        self.owner[slot] = rowid;
         self.slots.insert(rowid, (tag, slot));
     }
 
     fn take(&mut self, rowid: i64) {
         if let Some((_, slot)) = self.slots.remove(&rowid) {
+            self.owner[slot] = FREE;
             self.free.push(slot);
             self.dead += 2; // the add and the remove
         }
@@ -268,6 +275,12 @@ impl VectorFile {
                 &self.data[slot * self.dim..(slot + 1) * self.dim],
             )
         })
+    }
+
+    /// The storage, slot by slot: `dim` f16 values per slot, and each slot's chunk rowid
+    /// ([`FREE`] for an empty slot). For scans that want contiguous memory.
+    pub fn slots(&self) -> (&[f16], &[i64]) {
+        (&self.data, &self.owner)
     }
 
     /// Whether chunk `rowid` has a vector.
