@@ -56,6 +56,7 @@ pub struct Engine {
     config: Config,
     embedder: Option<(Embedder, i64)>,
     vectors: Option<Arc<Mutex<Vectors>>>,
+    keyword_docs: Mutex<keyword::DocTable>,
     dir: PathBuf,
     _lock: File,
 }
@@ -121,6 +122,7 @@ impl Engine {
             config,
             embedder,
             vectors,
+            keyword_docs: Mutex::new(keyword::DocTable::new()),
             dir,
             _lock: lock,
         })
@@ -228,6 +230,29 @@ impl Engine {
         };
         let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
         v.catch_up(self.store.conn(), encoder)
+    }
+
+    /// The best `k` chunks of `namespace` for `query` by BM25 alone, as (chunk rowid, score),
+    /// best first. Keeps the keyword index's per-chunk table in memory between calls.
+    pub fn keyword_search(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+    ) -> Result<Vec<(i64, f64)>> {
+        Namespace::new(namespace)?;
+        let mut docs = self
+            .keyword_docs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        keyword::search_with(
+            self.store.conn(),
+            &mut docs,
+            namespace,
+            query,
+            k,
+            &self.config.keyword,
+        )
     }
 
     /// Searches `namespace` for `query`, best first, at most `k` hits. `query_time` is the
