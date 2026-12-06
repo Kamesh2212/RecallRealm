@@ -61,13 +61,14 @@ def build(lme_entries: list[dict], locomo_convs: list[dict], seed: int = SEED) -
     }
 
 
-def load(path: Path = SPLITS_FILE) -> dict:
+def load(path: Path | None = None) -> dict:
+    path = path or SPLITS_FILE
     if not path.exists():
         raise SystemExit(f"{path} not found; run `python -m rrbench.splits build` first.")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def ids_for(dataset: str, split: str, path: Path = SPLITS_FILE) -> set[str] | None:
+def ids_for(dataset: str, split: str, path: Path | None = None) -> set[str] | None:
     """Instance ids in `split` for `dataset`; None means every instance ("all")."""
     if split == "all":
         return None

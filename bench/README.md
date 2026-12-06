@@ -50,6 +50,10 @@ Each competitor has its own virtual environment so dependency trees never mix:
 - LongMemEval: 251 dev / 249 test questions, stratified by question type and abstention, seed 2212.
   LongMemEval-S and -M share the same question ids and therefore the same split.
 
+`--limit N` takes the first N questions **in file order**. LongMemEval's file is grouped by question
+type, so a limited run covers only one or two types: use it for smoke tests, never for numbers.
+An interrupted run continues with `--resume <file>.jsonl` (results are flushed per instance).
+
 Every run uses **dev** by default. Tune on dev only. `--split test` (or `all`) is refused unless
 `--release-gate` is passed, and test results must never feed back into tuning. Moving a question
 between splits needs `python -m rrbench.splits build --force` and a reviewed commit.
