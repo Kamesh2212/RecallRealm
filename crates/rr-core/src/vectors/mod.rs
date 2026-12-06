@@ -130,6 +130,15 @@ pub struct Vectors {
     index_added: usize,
 }
 
+/// How a search was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Exact scan of the vector file (no index yet, a small store, or a selective filter).
+    Exact,
+    /// HNSW candidates rescored with the f16 vectors, plus a scan of rows the index lacks.
+    Hnsw,
+}
+
 /// What the HNSW index holds and has done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexStats {
@@ -419,6 +428,53 @@ impl Vectors {
             self.hnsw.save(conn, &self.dir, self.model_id)?;
         }
         Ok(())
+    }
+
+    /// The `k` best chunks for `query`, best first; ties order by chunk rowid. `filter` is a
+    /// predicate with the number of live vectors it accepts. Routes to exact search or to HNSW
+    /// (see [`Route`]); a result never holds a rowid the vector file lacks, and the index being
+    /// missing, behind or emptied costs speed, never results.
+    pub fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: Option<(Filter<'_>, usize)>,
+    ) -> Result<Vec<Hit>> {
+        Ok(self.search_routed(query, k, filter)?.0)
+    }
+
+    /// Like [`Vectors::search`], also saying which route answered.
+    pub fn search_routed(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: Option<(Filter<'_>, usize)>,
+    ) -> Result<(Vec<Hit>, Route)> {
+        let live = self.file.len();
+        let f = filter.map(|(f, _)| f);
+        let selective =
+            filter.is_some_and(|(_, n)| (n as f64) < self.cfg.exact_share * live as f64);
+        if k == 0 || self.hnsw.is_empty() || live < self.cfg.hnsw_min || selective {
+            return Ok((VectorIndex::search(&self.file, query, k, f)?, Route::Exact));
+        }
+        let accept = |r: i64| self.file.contains(r) && f.is_none_or(|f| f(r));
+        let mut ids = self
+            .hnsw
+            .candidates(query, self.cfg.hnsw_oversample.max(1) * k, accept)?;
+        let mark = self.hnsw.high_water();
+        if self.file.high_water() > mark {
+            // Rows the index has not absorbed yet are scanned, not skipped.
+            let (_, owner) = self.file.slots();
+            ids.extend(
+                owner
+                    .iter()
+                    .copied()
+                    .filter(|&r| r > mark && r != FREE && accept(r)),
+            );
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok((hnsw::rescore(&self.file, query, &ids, k), Route::Hnsw))
     }
 
     /// What the HNSW index holds.

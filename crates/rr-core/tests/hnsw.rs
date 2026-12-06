@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use rr_core::vectors::{Encoder, Hnsw, VectorFile, VectorIndex, rescore};
+use rr_core::store::Store;
+use rr_core::vectors::{Encoder, Hit, Hnsw, Route, VectorFile, VectorIndex, Vectors, rescore};
 use rr_core::{Config, Document, Engine};
 
 const DIM: usize = 384;
@@ -77,13 +78,13 @@ fn build(file: &VectorFile) -> Hnsw {
     h
 }
 
-fn recall(exact: &[rr_core::vectors::Hit], got: &[rr_core::vectors::Hit]) -> f64 {
+fn recall(exact: &[Hit], got: &[Hit]) -> f64 {
     let want: std::collections::HashSet<i64> = exact.iter().map(|h| h.rowid).collect();
     got.iter().filter(|h| want.contains(&h.rowid)).count() as f64 / want.len().max(1) as f64
 }
 
 /// The routed-path candidate step: HNSW candidates, rescored with the f16 file.
-fn routed(h: &Hnsw, file: &VectorFile, q: &[f32], k: usize) -> Vec<rr_core::vectors::Hit> {
+fn routed(h: &Hnsw, file: &VectorFile, q: &[f32], k: usize) -> Vec<Hit> {
     let c = h
         .candidates(q, OVERSAMPLE * k, |r| file.contains(r))
         .unwrap();
@@ -364,4 +365,115 @@ fn kill_during_indexing_catches_up() {
         "only the rows above the mark"
     );
     assert_eq!((after.len, after.high_water), (2800, file_hw));
+}
+
+// ---- routing (Vectors::search) ----
+
+/// A store directory holding `vecs` (rowids 1..) as model 1's vector file, marked as embedded.
+fn seeded(dir: &Path, vecs: &[Vec<f32>]) -> Store {
+    let store = Store::open(dir.join("memory.db")).unwrap();
+    let file = fill(&Vectors::path(dir, 1), vecs);
+    store
+        .conn()
+        .execute(
+            "INSERT INTO index_state(name, high_water, updated_at) VALUES ('vector:1', ?1, 0)",
+            [file.high_water()],
+        )
+        .unwrap();
+    store
+}
+
+fn routed_config(hnsw_min: usize) -> rr_core::config::VectorStorage {
+    rr_core::config::VectorStorage {
+        hnsw_min,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn filtered_recall_1_percent_uses_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let vecs = clustered(20_000, 200, DIM, 11);
+    let store = seeded(dir.path(), &vecs);
+    let mut v = Vectors::open(store.conn(), dir.path(), 1, DIM, &routed_config(1000)).unwrap();
+    v.index_catch_up(store.conn()).unwrap();
+    assert_eq!(v.index_stats().len, 20_000);
+    let keep = |r: i64| r % 100 == 0;
+    let queries = clustered(50, 200, DIM, 12);
+    for q in &queries {
+        let (hits, route) = v.search_routed(q, 100, Some((&keep, 200))).unwrap();
+        assert_eq!(route, Route::Exact);
+        let exact = v.file().search(q, 100, Some(&keep)).unwrap();
+        assert_eq!(recall(&exact, &hits), 1.0);
+        assert_eq!(hits, exact);
+    }
+}
+
+#[test]
+fn filtered_recall_10_percent() {
+    let dir = tempfile::tempdir().unwrap();
+    let vecs = clustered(20_000, 200, DIM, 13);
+    let store = seeded(dir.path(), &vecs);
+    let mut v = Vectors::open(store.conn(), dir.path(), 1, DIM, &routed_config(1000)).unwrap();
+    v.index_catch_up(store.conn()).unwrap();
+    let keep = |r: i64| r % 10 == 0;
+    let queries = clustered(200, 200, DIM, 14);
+    let mut total = 0.0;
+    for q in &queries {
+        let (hits, route) = v.search_routed(q, 100, Some((&keep, 2000))).unwrap();
+        assert_eq!(route, Route::Hnsw);
+        assert!(hits.iter().all(|h| keep(h.rowid)));
+        total += recall(&v.file().search(q, 100, Some(&keep)).unwrap(), &hits);
+    }
+    let avg = total / queries.len() as f64;
+    assert!(avg >= 0.99, "filtered recall@100 = {avg}");
+}
+
+#[test]
+fn search_never_returns_removed_or_unindexed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let vecs = clustered(3000, 30, DIM, 15);
+    let store = seeded(dir.path(), &vecs[..2500]);
+    let cfg = routed_config(500);
+    // The index is saved, and only then are rows 1..=200 removed: the file on disk is stale.
+    {
+        let mut v = Vectors::open(store.conn(), dir.path(), 1, DIM, &cfg).unwrap();
+        v.index_catch_up(store.conn()).unwrap();
+        v.save_index(store.conn()).unwrap();
+        v.remove(store.conn(), &(1..=200).collect::<Vec<i64>>())
+            .unwrap();
+    }
+    // Rows 2501..=3000 reach the vector file but not the index.
+    {
+        let mut f = VectorFile::open(Vectors::path(dir.path(), 1), 1, DIM).unwrap();
+        let items: Vec<(i64, u64, &[f32])> = (2500..3000)
+            .map(|i| (i as i64 + 1, 0, vecs[i].as_slice()))
+            .collect();
+        f.add(&items, Some(3000)).unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE index_state SET high_water = 3000 WHERE name = 'vector:1'",
+                [],
+            )
+            .unwrap();
+    }
+    let v = Vectors::open(store.conn(), dir.path(), 1, DIM, &cfg).unwrap();
+    let stats = v.index_stats();
+    assert_eq!(stats.len, 2500, "the stale saved index, removals included");
+    for (i, q) in vecs.iter().enumerate().step_by(7) {
+        let (hits, route) = v.search_routed(q, 50, None).unwrap();
+        assert_eq!(route, Route::Hnsw);
+        assert!(hits.iter().all(|h| v.file().contains(h.rowid)), "query {i}");
+        assert!(hits.iter().all(|h| h.rowid > 200), "removed rows returned");
+        let exact = v.file().search(q, 50, None).unwrap();
+        assert!(recall(&exact, &hits) >= 0.9, "query {i}");
+        if i >= 2500 {
+            assert_eq!(
+                hits[0].rowid,
+                i as i64 + 1,
+                "an unindexed row is still found"
+            );
+        }
+    }
 }
