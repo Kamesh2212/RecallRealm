@@ -1,4 +1,7 @@
-"""System names → adapters. Competitor adapters import lazily so each runs in its own extra."""
+"""System names → adapters. Competitor adapters import lazily so each runs in its own extra.
+
+Only LLM-free systems are measured: RecallRealm uses no LLM, and its competitor is MemPalace.
+"""
 
 from __future__ import annotations
 
@@ -16,12 +19,4 @@ def make_system(name: str) -> MemorySystem:
         from rrbench.systems.mempalace_sys import MemPalaceSystem
 
         return MemPalaceSystem(name)
-    if name == "mem0":
-        from rrbench.systems.mem0_sys import Mem0System
-
-        return Mem0System()
-    if name == "graphiti":
-        from rrbench.systems.graphiti_sys import GraphitiSystem
-
-        return GraphitiSystem()
     raise SystemExit(f"unknown system: {name}")

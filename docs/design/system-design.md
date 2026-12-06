@@ -1,7 +1,7 @@
 # RecallRealm — System Design
 
 **Status:** Approved for the core engine (issue #1) · **Builds on:** the initial project report ("Hybrid Cognitive Memory System — Project Requirements, Design Principles, Architecture and Technical Decisions")
-**Competitors:** every comparable AI memory system (listed in [the scorecard](../benchmarks/scorecard.md)). MemPalace v3.12.0 is the first one measured and the one this design is compared against in detail, because its internals are well understood.
+**Main competitor:** MemPalace v3.12.0, a local, LLM-free, verbatim memory system ([the scorecard](../benchmarks/scorecard.md)). RecallRealm uses no LLMs, so systems that need an LLM to build or read memory (Mem0, Zep/Graphiti, Letta and similar) are out of scope.
 
 This design keeps the project report's concepts and adds what the report was missing: measurable targets, a concrete data model, retrieval algorithms, an operations model, security, and a tech stack. The reasoning behind each change is in [../review/project-report-review.md](../review/project-report-review.md). Individual decisions are recorded as ADRs in [../adr/](../adr/).
 
@@ -9,7 +9,7 @@ This design keeps the project report's concepts and adds what the report was mis
 
 ## 1. Goal
 
-Build a local-first memory system for people and AI agents that **outperforms every comparable AI memory system on every measurable axis**: retrieval quality, answer quality, latency, throughput, storage, memory footprint, cost, and capability. It must keep the strengths of the best local systems:
+Build a local-first memory system for people and AI agents that **outperforms MemPalace on every measurable axis**: retrieval quality, latency, throughput, storage, memory footprint, cost, and capability, **without any LLM**. It must keep the strengths of the best local systems:
 
 - original text is stored word for word and is always the evidence;
 - it runs on the user's machine with zero external API calls by default;
@@ -27,16 +27,17 @@ RecallRealm serves four uses, all from one store:
 ## 2. Non-negotiable principles
 
 1. **Verbatim evidence.** Source text is stored once, unchanged. Everything else is derived and points back to it.
-2. **Local-first.** No content leaves the machine unless the user configures a provider. Local LLM runtimes on localhost (Ollama, llama.cpp, LM Studio, vLLM) count as local. No telemetry.
+2. **Local-first.** No content leaves the machine. No telemetry.
 3. **Derived data is rebuildable.** Vectors, keyword indexes, graph edges, taxonomies and activation state can all be regenerated from the canonical store.
 4. **Bounded computation.** Every retrieval stage has a budget: nodes visited, candidates, tokens, milliseconds.
-5. **Selective work.** No LLM call on the write path. No expensive retrieval stage unless the query needs it.
-6. **Measured, not assumed.** A capability ships only if the benchmark harness shows it helps. Infrastructure changes ship only if they win on the harness.
-7. **The user can always delete.** Immutability applies to RecallRealm, not to the user (see §11).
+5. **No LLMs.** No generative language model anywhere: not on the write path, not in enrichment, not in retrieval, not in the benchmark harness. The only models are small local encoders (embedder, cross-encoder reranker, entity tagger, classifiers) run through ONNX.
+6. **Selective work.** No expensive retrieval stage unless the query needs it.
+7. **Measured, not assumed.** A capability ships only if the benchmark harness shows it helps. Infrastructure changes ship only if they win on the harness.
+8. **The user can always delete.** Immutability applies to RecallRealm, not to the user (see §11).
 
 ## 3. Targets
 
-Every number is measured on the same machine, the same corpus and the same harness for RecallRealm and every competitor. The table shows MemPalace, the first competitor measured; the scorecard holds the full competitor list. Full scorecard and method: [../benchmarks/scorecard.md](../benchmarks/scorecard.md).
+Every number is measured on the same machine, the same corpus and the same harness for RecallRealm and MemPalace. Full scorecard and method: [../benchmarks/scorecard.md](../benchmarks/scorecard.md).
 
 | Measure | MemPalace (published) | Target |
 |---|---|---|
@@ -51,7 +52,7 @@ Every number is measured on the same machine, the same corpus and the same harne
 | Idle RAM | to measure | lower |
 | Ingest throughput (CPU-only) | to measure | higher |
 
-New benchmark families that no competitor publishes (multi-hop, current-vs-past state, abstention, contradiction, context leakage) get a baseline first, and then must improve release over release.
+New benchmark families that MemPalace does not publish (multi-hop, current-vs-past state, abstention, contradiction, context leakage) get a baseline first, and then must improve release over release.
 
 ## 4. Architecture overview
 
@@ -63,7 +64,7 @@ New benchmark families that no competitor publishes (multi-hop, current-vs-past 
  │  write path:  redact → normalise → segment → append (WAL) → enqueue jobs        │
  │  job workers: L1 index (embed, FTS, entities, dates) → L2 enrich → L3 consolidate│
  │  read path:   route → candidates (vector, BM25, graph, time) → RRF → filters     │
- │               → PPR activation (if needed) → rerank → pack → answer + trace     │
+ │               → PPR activation (if needed) → rerank → pack → results + trace    │
  └──────────────────────────────────────────────────────────────────────────────────┘
           │                         │                              │
    memory.db (SQLite, WAL)    vectors.usearch (mmap)          models/ (ONNX, GGUF via
@@ -152,11 +153,11 @@ IDs are derived from the namespace, the content hash and offsets, so re-ingestin
 |---|---|---|---|
 | L0 | Source, spans, hashes, timestamps | Always, synchronous | Daemon |
 | L1 | Embeddings, FTS, entity mentions (GLiNER-class model), date parsing, context tags from path, project and session | Always, background, seconds | Local ONNX on CPU (GPU optional) |
-| L2 | Facts, events, decisions, state changes, procedures | Only when a cheap classifier flags the chunk as a decision, change, commitment, preference or procedure | Local LLM, output forced into a JSON schema |
-| L3 | Cross-memory links, taxonomy, contradiction checks, consolidation | Scheduled, idle-time, budgeted | Local LLM + small NLI model |
+| L2 | Facts, events, decisions, state changes, procedures | Only when a cheap classifier flags the chunk as a decision, change, commitment, preference or procedure | Rules and patterns over L1 entities and dates, plus small local classifiers (ONNX); the verbatim span is the record |
+| L3 | Cross-memory links, taxonomy, contradiction checks, consolidation | Scheduled, idle-time, budgeted | Co-occurrence statistics + small NLI cross-encoder (ONNX) |
 
 - Every derived item shows its enrichment status and confidence.
-- Unconfirmed LLM output is never presented as a settled fact.
+- Extracted structure is an index over verbatim spans; it is never presented as a settled fact without its source span.
 - Contradiction checks run only on facts that share a subject and relationship type.
 
 ## 8. Read path
@@ -170,7 +171,7 @@ A rule set plus a small local classifier reads the query and decides:
 - **time constraints** ("last Tuesday", "current", "in March");
 - **context** (active project, task).
 
-There is no LLM call in routing. If the classifier is unsure, it falls back to the default path: vector + BM25 + RRF + rerank. That path alone must already beat every competitor's retrieval.
+There is no LLM call in routing. If the classifier is unsure, it falls back to the default path: vector + BM25 + RRF + rerank. That path alone must already beat MemPalace's retrieval.
 
 ### 8.2 Stages
 
@@ -180,7 +181,7 @@ There is no LLM call in routing. If the classifier is unsure, it falls back to t
 4. **Activation (only for association, multi-hop or "why" queries).** Personalized PageRank by the push method over the entity–event–chunk graph, seeded by query entities and top candidates. Bounded by residual threshold ε and a node budget. Edges are weighted by type, confidence, and node specificity (an IDF-like penalty for hub nodes such as "user"). See ADR-0007.
 5. **Rerank** the top 30–50 with a local cross-encoder. A retention prior (§9) and time relevance are added as small, bounded adjustments.
 6. **Pack.** Fill the caller's token budget with MMR (maximal marginal relevance, to avoid near-duplicates). Merge adjacent spans into one passage. Attach the facts and timeline the router asked for.
-7. **Answer with provenance.** Every returned item carries its source, span offsets, and a trace explaining why it ranked where it did.
+7. **Return with provenance.** Every returned item carries its source, span offsets, and a trace explaining why it ranked where it did.
 
 ### 8.3 Fallbacks
 
@@ -218,11 +219,11 @@ A procedure stores its steps, preconditions, the episodes it came from, and outc
 
 ## 12. Interfaces and compatibility
 
-- **MCP server** exposing a tool set that is a superset of the common tools in MemPalace and Mem0-style memory servers, so existing agent prompts keep working.
+- **MCP server** exposing a tool set that is a superset of MemPalace's tools, so existing agent prompts keep working.
 - **CLI** for ingest, search, explain, export, rebuild, doctor.
 - **Python SDK** (PyO3) for integrations and the benchmark harness.
 - **Hooks** as small native binaries for Claude Code, Codex, Gemini and others.
-- **Importer:** one command imports a MemPalace palace — drawers, wings, rooms, knowledge-graph facts, hallways and tunnels — and keeps drawer IDs as aliases. Importers for other systems' exports (Mem0, Zep, Letta) follow.
+- **Importer:** one command imports a MemPalace palace — drawers, wings, rooms, knowledge-graph facts, hallways and tunnels — and keeps drawer IDs as aliases.
 - **Export** to JSONL and Markdown at any time. The user owns the data.
 
 ## 13. Tech stack
@@ -238,7 +239,7 @@ Summary (rationale in the ADRs):
 | Embeddings | ONNX Runtime (`ort`). Model chosen by benchmark among bge-small / bge-m3, EmbeddingGemma-300M, nomic-embed v1.5, Qwen3-Embedding-0.6B. Matryoshka preferred. Every vector versioned | 0005 |
 | Reranker | Small cross-encoder via ONNX, int8 | 0006 |
 | Entities and dates | GLiNER-class model via ONNX, rule-based date parser | 0010 |
-| LLM enrichment | OpenAI-compatible client for local runtimes, JSON-schema-constrained output, 4–8B class default. External providers only if the user adds a key | 0010 |
+| Structured enrichment | Rules plus small ONNX classifiers and an NLI cross-encoder. No LLM | 0010 |
 | Graph algorithms | In-memory CSR adjacency built from SQLite, PPR-push | 0007 |
 | Interfaces | MCP (`rmcp`), CLI (`clap`), Python (PyO3 / maturin), localhost HTTP (`axum`, optional) | — |
 | Security | Secret redaction, deletion with `secure_delete`, optional SQLCipher. Per-source keys when backups or sync ship | 0012 |
@@ -249,10 +250,10 @@ Summary (rationale in the ADRs):
 
 | Phase | Work | Exit criterion |
 |---|---|---|
-| **0 — Harness and baseline** | Benchmark harness with adapters for every competitor. Competitors measured on the same machine. Corpora for LongMemEval, LoCoMo, ConvoMem, MemBench, plus new multi-hop, time, abstention and context-leakage sets | Reproducible baseline scorecard |
-| **1 — Core store and default retrieval** | Daemon, schema, write path, L1 indexing, vector + BM25 + RRF + reranker, packing, MCP/CLI, importer | Beats every competitor on retrieval and answer quality on the public benchmarks, and on latency, storage and RAM |
+| **0 — Harness and baseline** | Benchmark harness with adapters for MemPalace and a plain RAG baseline, measured on the same machine. Corpora for LongMemEval, LoCoMo, ConvoMem, MemBench, plus new multi-hop, time, abstention and context-leakage sets | Reproducible baseline scorecard |
+| **1 — Core store and default retrieval** | Daemon, schema, write path, L1 indexing, vector + BM25 + RRF + reranker, packing, MCP/CLI, importer | Beats MemPalace on retrieval quality (and evidence recall at a token budget) on the public benchmarks, and on latency, storage and RAM |
 | **2 — Entities, graph, time** | Entity resolution, typed edges with provenance, three-time model, supersession | Current-vs-past and contradiction benchmarks above baseline |
-| **3 — Episodes and procedures** | L2 enrichment, decision and event records, procedure records with outcomes | Episode and "what changed" questions answerable with evidence |
+| **3 — Episodes and procedures** | L2 enrichment (rules + classifiers), decision and event records, procedure records with outcomes | Episode and "what changed" questions answerable with evidence |
 | **4 — Association** | PPR-push activation, routing for association and multi-hop queries | Multi-hop benchmark above baseline at fixed latency budget |
 | **5 — Context and consolidation** | Context scopes, leakage filters, retention prior, L3 consolidation, taxonomy views | Context-leakage benchmark above baseline |
 | **6 — Learned ranking** | Learning-to-rank over all signals | Improves every benchmark over phase 5 |

@@ -4,5 +4,3 @@ results/
 .venv/
 __pycache__/
 *.egg-info/
-.venv-mem0/
-.venv-graphiti/

@@ -6,14 +6,14 @@ A local-first memory system for people and AI agents. It combines semantic, epis
 
 ## Goal
 
-Outperform every comparable memory system for AI (MemPalace, Mem0, Zep/Graphiti, Letta, Cognee, LangMem, Supermemory, MemOS and others) on every measurable axis:
+Outperform MemPalace, the main competitor, on every measurable axis, **without any LLM**:
 
 - retrieval quality;
 - latency and throughput;
 - storage and memory footprint;
 - capability.
 
-It must stay lightweight, run locally, and make zero external API calls by default.
+It must stay lightweight and run locally with zero external API calls. Like MemPalace, it uses no generative language model anywhere; the only models are small local encoders (embedder, reranker, entity tagger). LLM-based memory systems (Mem0, Zep/Graphiti, Letta and similar) are out of scope.
 
 ## Documents
 
@@ -21,7 +21,7 @@ It must stay lightweight, run locally, and make zero external API calls by defau
 |---|---|
 | [docs/design/system-design.md](docs/design/system-design.md) | The current design: architecture, data model, write and read paths, enrichment, retention, security, interfaces, tech stack, roadmap |
 | [docs/review/project-report-review.md](docs/review/project-report-review.md) | Gaps found in the initial project report, and where the design addresses each one |
-| [docs/benchmarks/scorecard.md](docs/benchmarks/scorecard.md) | Targets, competitor list and method for comparing against every comparable system |
+| [docs/benchmarks/scorecard.md](docs/benchmarks/scorecard.md) | Targets and method for comparing against MemPalace |
 | [docs/adr/](docs/adr/) | Architecture decision records, one per major decision |
 | [bench/](bench/) | Benchmark harness (rrbench) and step 0 findings |
 
@@ -38,7 +38,7 @@ It must stay lightweight, run locally, and make zero external API calls by defau
 | [0007](docs/adr/0007-activation-ppr.md) | Spreading activation as Personalized PageRank (push) |
 | [0008](docs/adr/0008-single-writer-daemon.md) | One engine per store (embedded or daemon), lazy models, outbox jobs |
 | [0009](docs/adr/0009-granularity.md) | Normalised-text sources as append-only logs → Span → Chunk → derived items |
-| [0010](docs/adr/0010-extraction.md) | Local extraction first; LLM only for selected chunks |
+| [0010](docs/adr/0010-extraction.md) | Extraction with local encoders and rules; no LLM |
 | [0011](docs/adr/0011-retention.md) | Retention as a ranking prior, never deletion |
 | [0012](docs/adr/0012-security.md) | Redaction, poisoning defence, real deletion via secure_delete, namespaces |
 

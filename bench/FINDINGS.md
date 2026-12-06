@@ -1,11 +1,9 @@
 # Step 0 findings (local, in progress)
 
 Machine: Windows 11, Intel 16 logical / 10 physical cores, 23.7 GB RAM,
-RTX 3050 6 GB laptop GPU. LLM for LLM-based systems: Qwen3 8B (qwen3-agent) on
-Ollama, thinking off, 34%/66% CPU/GPU split. Everything ran locally; Mem0 and
-Graphiti telemetry forced off.
+RTX 3050 6 GB laptop GPU. Everything ran locally.
 
-Retrieval track only (no answer generation yet). Paired tests: bootstrap
+Retrieval track only: RecallRealm uses no LLM, so there is no answer generation or LLM judge. Paired tests: bootstrap
 (10k) and exact McNemar; "+/-" = questions won/lost against the baseline.
 
 ## LongMemEval-S (session level, primary R@5 = recall_any@5)
@@ -40,7 +38,11 @@ long sessions matters: the chunk=800 recipes test this.
 \* latency measured while two screening jobs shared the CPU; re-measured in the
 final runs.
 
-## LLM-based competitors
+## LLM-based systems (measured once, now out of scope)
+
+These runs used Qwen3 8B on Ollama (thinking off), with Mem0 and Graphiti telemetry forced off.
+On 2026-12-06 the project dropped LLMs entirely and made MemPalace the competitor; the Mem0 and
+Graphiti adapters were removed. The results are kept as a record.
 
 **Mem0** (mem0ai, Ollama Qwen3 8B, fastembed bge-small, embedded Qdrant),
 LoCoMo conversation 1 only (197 questions, session level): R@10 91.3%, R@1

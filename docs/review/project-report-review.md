@@ -11,7 +11,7 @@ The report is strong on concepts:
 - separate event, recorded and valid times;
 - enrichment only where it pays off.
 
-As an engineering plan for a system that must beat every comparable AI memory system on every axis, it has gaps in five areas.
+As an engineering plan for a system that must beat MemPalace on every axis, it has gaps in five areas.
 
 ## A. The goal is not measurable
 
@@ -83,7 +83,7 @@ As an engineering plan for a system that must beat every comparable AI memory sy
 - **Roadmap order.** The report starts with the knowledge graph. The design starts with the benchmark harness and improved default retrieval. Without them, nobody can tell whether the graph helps.
 - **The extraction method was not specified.** The design uses:
   - a fast local entity model and a rule-based date parser at L1;
-  - a JSON-schema-constrained local LLM at L2, only for chunks a cheap classifier selects.
+  - rules and small local classifiers at L2, only for chunks a cheap classifier selects (no LLM; see ADR-0010).
 - **Contradiction detection** runs a small natural-language-inference model, only on facts with the same subject and relationship type.
 - **No tech stack.** Added in design §13 and the ADRs.
 
@@ -107,5 +107,5 @@ A second review, of the design itself, changed these decisions. Points 9 and 16 
 | Equal-weight BM25 fusion hurt LoCoMo (−6.2 pts R@10) | Weighted RRF, weights tuned on the dev split | 0006 |
 | Tuning and reporting on the same questions | Fixed dev/test split; test split only at release gates | scorecard |
 | LongMemEval-S is too easy to separate systems | Add LongMemEval-M; report R@1 and MRR | scorecard |
-| Packing choices need answer quality, not recall | Small answer track on the dev split | scorecard |
+| Packing choices need more than top-k recall | Budget track: evidence recall inside a fixed token budget (no LLM answerer or judge) | scorecard |
 | No plan for schema upgrades | Forward-only migrations with automatic backup, `doctor` | 0002 |
