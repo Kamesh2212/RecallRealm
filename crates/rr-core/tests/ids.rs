@@ -39,13 +39,10 @@ fn namespace_rules() {
 fn bad_spans_are_rejected() {
     let h = ContentHash::of(b"hello");
     for (s, e) in [(2, 2), (3, 1), (0, 6)] {
-        assert_eq!(
-            SpanId::derive(&ns("a"), &h, 5, s, e),
-            Err(Error::InvalidSpan {
-                start: s,
-                end: e,
-                len: 5
-            })
+        let got = SpanId::derive(&ns("a"), &h, 5, s, e);
+        assert!(
+            matches!(got, Err(Error::InvalidSpan { start, end, len: 5 }) if start == s && end == e),
+            "{got:?}"
         );
     }
 }
