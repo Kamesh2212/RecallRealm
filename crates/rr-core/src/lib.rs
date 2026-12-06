@@ -4,6 +4,7 @@
 //! `docs/design/system-design.md`). This crate is the library; the Python binding (`rr-py`)
 //! and later the daemon, CLI and MCP server are thin layers over it.
 
+pub mod codec;
 pub mod config;
 pub mod engine;
 pub mod error;

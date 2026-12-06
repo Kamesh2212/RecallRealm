@@ -1,0 +1,89 @@
+//! Source text in the store: blocks written and read through the codec.
+
+use rusqlite::{Connection, params};
+
+use crate::codec::{self, Block, Dictionary};
+use crate::error::{Error, Result};
+
+fn block_rows(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Block>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(args, |r| {
+        let checksum: Vec<u8> = r.get(4)?;
+        Ok((
+            r.get::<_, u32>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get(3)?,
+            checksum,
+        ))
+    })?;
+    rows.map(|row| {
+        let (seq, start, end, zstd, sum) = row?;
+        let checksum = sum
+            .try_into()
+            .map_err(|_| Error::Corrupt(format!("block {seq} checksum size")))?;
+        Ok(Block {
+            seq,
+            byte_start: start as usize,
+            byte_end: end as usize,
+            zstd,
+            checksum,
+        })
+    })
+    .collect()
+}
+
+/// Writes `text` as the blocks of `source_id` (which must have no blocks yet).
+pub fn put_text(conn: &Connection, source_id: i64, text: &str, dict: &Dictionary) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO source_block(source_id, seq, byte_start, byte_end, zstd_blob, checksum)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for b in codec::encode(text, dict)? {
+        stmt.execute(params![
+            source_id,
+            b.seq,
+            b.byte_start as i64,
+            b.byte_end as i64,
+            b.zstd,
+            &b.checksum[..]
+        ])?;
+    }
+    Ok(())
+}
+
+/// `text[start..end]` of a source, decompressing only the blocks that overlap the range.
+pub fn read_range(
+    conn: &Connection,
+    source_id: i64,
+    start: usize,
+    end: usize,
+    dict: &Dictionary,
+) -> Result<String> {
+    let blocks = block_rows(
+        conn,
+        "SELECT seq, byte_start, byte_end, zstd_blob, checksum FROM source_block
+         WHERE source_id = ?1 AND byte_end > ?2 AND byte_start < ?3 ORDER BY seq",
+        params![source_id, start as i64, end as i64],
+    )?;
+    codec::read_range(&blocks, dict, start, end)
+}
+
+/// The whole text of a source, checked against its stored SHA-256.
+pub fn read_all(conn: &Connection, source_id: i64, dict: &Dictionary) -> Result<String> {
+    let sha: Vec<u8> = conn.query_row(
+        "SELECT sha256 FROM source WHERE id = ?1",
+        [source_id],
+        |r| r.get(0),
+    )?;
+    let sha: [u8; 32] = sha
+        .try_into()
+        .map_err(|_| Error::Corrupt(format!("source {source_id} sha256 size")))?;
+    let blocks = block_rows(
+        conn,
+        "SELECT seq, byte_start, byte_end, zstd_blob, checksum FROM source_block
+         WHERE source_id = ?1 ORDER BY seq",
+        [source_id],
+    )?;
+    codec::decode_all(&blocks, dict, &sha)
+}

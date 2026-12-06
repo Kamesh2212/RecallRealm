@@ -13,17 +13,24 @@ blake3 = "1.8.9"
 rusqlite = { version = "0.40.2", features = ["bundled", "backup"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11.3"
 thiserror = "2.0.21"
 tracing = "0.1.44"
+zstd = "0.14.5"
 
 [dev-dependencies]
 criterion = "0.8.2"
 insta = "1.49.0"
 proptest = "1.12.0"
 tempfile = "3.27.0"
+zstd = "0.14.5"
 
 [[bench]]
 name = "ids"
+harness = false
+
+[[bench]]
+name = "codec"
 harness = false
 
 [lints]

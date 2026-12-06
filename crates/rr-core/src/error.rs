@@ -45,6 +45,9 @@ pub enum Error {
     /// A configuration that cannot be parsed or has unknown fields.
     #[error("config: {0}")]
     Config(#[from] serde_json::Error),
+    /// Stored data failed a checksum or does not fit together.
+    #[error("corrupt store data: {0}")]
+    Corrupt(String),
     /// An error from SQLite.
     #[error("store: {0}")]
     Sqlite(#[from] rusqlite::Error),
