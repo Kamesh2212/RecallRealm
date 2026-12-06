@@ -9,10 +9,13 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
+use crate::codec::Dictionary;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::id::Namespace;
+use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
 use crate::store::Store;
+use crate::store::ingest::{self, Ingested};
 
 /// A document to ingest: the harness's `Doc`.
 #[derive(Debug, Clone, Default)]
@@ -90,12 +93,22 @@ impl Engine {
         &self.store
     }
 
-    /// Ingests documents into `namespace`. Returns how many were accepted.
+    /// Ingests documents into `namespace`, one source each. Returns how many were accepted.
     ///
-    /// Stub until the write path lands (#13): validates its input and stores nothing.
+    /// A document with parts becomes a conversation (one span per part; `user`/`assistant`
+    /// speakers become roles); one without becomes a plain-text document.
     pub fn ingest(&mut self, namespace: &str, docs: &[Document]) -> Result<usize> {
-        Namespace::new(namespace)?;
+        let ns = Namespace::new(namespace)?;
+        for doc in docs {
+            self.ingest_source(&ns, &document_source(doc)?)?;
+        }
         Ok(docs.len())
+    }
+
+    /// Ingests one normalised source into `ns`: the write path (`store::ingest`).
+    pub fn ingest_source(&mut self, ns: &Namespace, src: &normalise::Source) -> Result<Ingested> {
+        let chunker = self.config.chunking.chunker();
+        ingest::ingest(self.store.conn(), ns, src, &chunker, &Dictionary::None)
     }
 
     /// Searches `namespace` for `query`, best first, at most `k` hits. `query_time` is the
@@ -125,4 +138,48 @@ impl Engine {
 
     /// Closes the engine and releases the store lock. Dropping it does the same.
     pub fn close(self) {}
+}
+
+fn parse_time(t: &str) -> Option<i64> {
+    time::iso8601(t)
+        .or_else(|| time::longmemeval(t))
+        .or_else(|| time::locomo(t))
+}
+
+/// A harness document as a normalised source.
+fn document_source(doc: &Document) -> Result<normalise::Source> {
+    let when = parse_time(&doc.time);
+    if doc.parts.is_empty() {
+        let mut src = normalise::normalise(
+            Format::Text,
+            &doc.id,
+            doc.text.as_bytes(),
+            Options::default(),
+        )?
+        .remove(0);
+        src.created_at = when;
+        return Ok(src);
+    }
+    let mut b = Builder::default();
+    for (i, part) in doc.parts.iter().enumerate() {
+        let who = doc
+            .speakers
+            .get(i)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty() && *s != "?");
+        let (role, speaker) = match who {
+            Some(r @ ("user" | "assistant")) => (Some(r.to_owned()), None),
+            other => (None, other.map(str::to_owned)),
+        };
+        b.message(
+            part,
+            Meta {
+                role,
+                speaker,
+                event_time: when,
+                external_id: None,
+            },
+        );
+    }
+    Ok(b.finish(doc.id.clone(), Kind::Conversation, when))
 }

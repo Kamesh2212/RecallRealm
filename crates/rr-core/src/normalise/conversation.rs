@@ -1,6 +1,10 @@
 //! Conversations: LongMemEval, LoCoMo and Claude Code transcripts.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 use serde_json::Value;
 
@@ -116,6 +120,56 @@ pub fn locomo(input: &str) -> Result<Vec<Source>> {
     Ok(out)
 }
 
+/// The fields of a transcript record the normaliser reads; everything else is skipped without
+/// being built (tool outputs can be large).
+#[derive(Deserialize)]
+struct Record<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(rename = "isSidechain", default)]
+    sidechain: bool,
+    #[serde(rename = "isMeta", default)]
+    meta: bool,
+    #[serde(rename = "sessionId", borrow)]
+    session: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    uuid: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    message: Option<Message<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Message<'a> {
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    content: Option<Content<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Content<'a> {
+    #[serde(borrow)]
+    Text(Cow<'a, str>),
+    #[serde(borrow)]
+    Blocks(Vec<Block<'a>>),
+    Other(IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct Block<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    input: Option<Value>,
+    content: Option<Value>,
+}
+
 /// Text of a tool result's `content` (a string or a list of text blocks).
 fn tool_result_text(v: &Value) -> String {
     match v {
@@ -140,47 +194,42 @@ pub fn claude_code(name: &str, input: &str, opts: Options) -> Result<Source> {
     let mut first_time = None;
     let lines: Vec<&str> = input.lines().filter(|l| !l.trim().is_empty()).collect();
     for (i, line) in lines.iter().enumerate() {
-        let rec: Value = match serde_json::from_str(line) {
+        let rec: Record = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(_) if i + 1 == lines.len() && !input.ends_with('\n') => break,
             Err(e) => return Err(format_error(f, format!("line {}: {e}", i + 1))),
         };
-        let kind = str_field(&rec, "type").unwrap_or("");
-        if !matches!(kind, "user" | "assistant")
-            || rec.get("isSidechain").and_then(Value::as_bool) == Some(true)
-            || rec.get("isMeta").and_then(Value::as_bool) == Some(true)
-        {
+        let kind = rec.kind.as_deref().unwrap_or("");
+        if !matches!(kind, "user" | "assistant") || rec.sidechain || rec.meta {
             continue;
         }
         if session.is_none() {
-            session = str_field(&rec, "sessionId").map(str::to_owned);
+            session = rec.session.as_deref().map(str::to_owned);
         }
-        let when = str_field(&rec, "timestamp").and_then(time::iso8601);
+        let when = rec.timestamp.as_deref().and_then(time::iso8601);
         first_time = first_time.or(when);
-        let uuid = str_field(&rec, "uuid").map(str::to_owned);
-        let Some(msg) = rec.get("message") else {
-            continue;
-        };
-        let role = str_field(msg, "role").unwrap_or(kind);
+        let uuid = rec.uuid.as_deref().map(str::to_owned);
+        let Some(msg) = rec.message else { continue };
+        let role = msg.role.as_deref().unwrap_or(kind);
         let meta = |role: &str| Meta {
             role: Some(role.to_owned()),
             event_time: when,
             external_id: uuid.clone(),
             ..Meta::default()
         };
-        match msg.get("content") {
-            Some(Value::String(s)) => b.message(s, meta(role)),
-            Some(Value::Array(parts)) => {
+        match msg.content {
+            Some(Content::Text(s)) => b.message(&s, meta(role)),
+            Some(Content::Blocks(parts)) => {
                 for p in parts {
-                    match str_field(p, "type") {
-                        Some("text") => b.message(str_field(p, "text").unwrap_or(""), meta(role)),
+                    match p.kind.as_deref() {
+                        Some("text") => b.message(p.text.as_deref().unwrap_or(""), meta(role)),
                         Some("tool_use") if opts.include_tool_io => {
-                            let call = p.get("input").map(Value::to_string).unwrap_or_default();
-                            let tool = str_field(p, "name").unwrap_or("tool");
+                            let call = p.input.map(|v| v.to_string()).unwrap_or_default();
+                            let tool = p.name.as_deref().unwrap_or("tool");
                             b.message(&format!("{tool} {call}"), meta("tool_use"));
                         }
                         Some("tool_result") if opts.include_tool_io => {
-                            let text = p.get("content").map(tool_result_text).unwrap_or_default();
+                            let text = p.content.as_ref().map(tool_result_text).unwrap_or_default();
                             b.message(&text, meta("tool_result"));
                         }
                         _ => {}

@@ -5,6 +5,7 @@
 //! the database. [`Store::doctor`] checks the store for damage and inconsistencies.
 
 mod doctor;
+pub mod ingest;
 pub mod text;
 
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use crate::error::{Error, Result};
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_core.sql"),
     include_str!("migrations/0002_index_state.sql"),
+    include_str!("migrations/0003_write_path.sql"),
 ];
 
 /// The schema version this engine writes.
