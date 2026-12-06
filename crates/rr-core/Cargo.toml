@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 blake3 = "1.8.9"
+half = "2"
 ort = "2.0.0-rc.15"
 regex = "1.13.2"
 rusqlite = { version = "0.40.2", features = ["bundled", "backup"] }
@@ -24,6 +25,8 @@ unicode-normalization = "0.1"
 zstd = "0.14.5"
 
 [dev-dependencies]
+half = "2"
+blake3 = "1.8.9"
 memory-stats = "1.2.0"
 criterion = "0.8.2"
 insta = "1.49.0"

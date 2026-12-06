@@ -26,3 +26,8 @@ Approximate nearest-neighbour search is the hottest part of retrieval. MemPalace
 - **LanceDB.** Strong, but a larger dependency than we need.
 - **Qdrant (embedded).** Good, but a second database.
 - **FAISS.** Excellent, but awkward to ship cross-platform from Rust.
+
+## Implementation notes (issue #18)
+- Until the HNSW index (#21), the per-model "index file" is `vectors-<model id>.rrv`: an append-only log of checksummed f16 records (add, remove, high-water mark) behind a header naming the model and dimension. A torn tail is cut off on open; a file for another model is set aside and rebuilt.
+- Embedding is a catch-up from the high-water mark (`index_state` `vector:<model id>`) in batches of 64 chunks, not one outbox job per chunk: chunk rowids only grow, so "above the mark" is exactly the work left. The batch is made durable in the file before the mark moves in SQLite. A lost or behind file is completed from the SQLite copy when it is on, otherwise the mark moves back and the chunks are embedded again.
+- Every vector carries its model (file and `vector.model`) and a tag of its chunk's chunker (`vectors::chunker_tag(chunk.chunker)`).
