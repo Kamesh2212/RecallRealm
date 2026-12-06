@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::id::Namespace;
 use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
+use crate::redact;
 use crate::store::Store;
 use crate::store::ingest::{self, Ingested};
 
@@ -108,7 +109,13 @@ impl Engine {
     /// Ingests one normalised source into `ns`: the write path (`store::ingest`).
     pub fn ingest_source(&mut self, ns: &Namespace, src: &normalise::Source) -> Result<Ingested> {
         let chunker = self.config.chunking.chunker();
-        ingest::ingest(self.store.conn(), ns, src, &chunker, &Dictionary::None)
+        let conn = self.store.conn();
+        if !self.config.redaction.enabled {
+            return ingest::ingest(conn, ns, src, &chunker, &Dictionary::None);
+        }
+        let mut src = src.clone();
+        let redactions = redact::redact(&mut src, self.config.redaction.keep_originals);
+        ingest::ingest_redacted(conn, ns, &src, &redactions, &chunker, &Dictionary::None)
     }
 
     /// Searches `namespace` for `query`, best first, at most `k` hits. `query_time` is the

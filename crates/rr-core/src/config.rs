@@ -18,6 +18,27 @@ pub struct Config {
     pub models: Models,
     /// Candidate lists, fusion and reranking.
     pub retrieval: Retrieval,
+    /// Secret redaction at ingest.
+    pub redaction: Redaction,
+}
+
+/// Secret redaction settings (ADR-0012).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Redaction {
+    /// Mask secrets before anything is stored.
+    pub enabled: bool,
+    /// Also keep each original secret in the store, so redaction can be reversed.
+    pub keep_originals: bool,
+}
+
+impl Default for Redaction {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keep_originals: false,
+        }
+    }
 }
 
 /// Chunking settings.

@@ -18,6 +18,7 @@ use crate::codec::{self, Dictionary};
 use crate::error::Result;
 use crate::id::{ChunkId, ContentHash, Namespace, PrefixHasher, SpanId};
 use crate::normalise::Source;
+use crate::redact::Redaction;
 
 /// Job kind: add a chunk to the keyword and vector indexes.
 pub const JOB_INDEX: &str = "index";
@@ -69,6 +70,18 @@ pub fn ingest<M: Measure>(
     chunker: &Chunker<M>,
     dict: &Dictionary,
 ) -> Result<Ingested> {
+    ingest_redacted(conn, ns, src, &[], chunker, dict)
+}
+
+/// [`ingest`] for a source whose secrets were masked (`redact::redact`): also records where.
+pub fn ingest_redacted<M: Measure>(
+    conn: &Connection,
+    ns: &Namespace,
+    src: &Source,
+    redactions: &[Redaction],
+    chunker: &Chunker<M>,
+    dict: &Dictionary,
+) -> Result<Ingested> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let sha = codec::sha256(&src.text);
     let latest = tx
@@ -98,9 +111,15 @@ pub fn ingest<M: Measure>(
                 chunks_removed: 0,
             });
         }
-        Some(l) if extends(&tx, &l, src)? => append(&tx, ns, src, &sha, &l, chunker, dict)?,
+        Some(l) if extends(&tx, &l, src)? => {
+            put_redactions(&tx, l.id, redactions.iter().filter(|r| r.start >= l.length))?;
+            append(&tx, ns, src, &sha, &l, chunker, dict)?
+        }
         Some(l) => create(&tx, ns, src, &sha, l.version + 1, Some(l.id), chunker, dict)?,
     };
+    if done.outcome != Outcome::Appended {
+        put_redactions(&tx, done.source_id, redactions.iter())?;
+    }
     tx.commit()?;
     Ok(done)
 }
@@ -352,6 +371,26 @@ fn put_chunks(
             r.end as i64
         ])?;
         add_job(tx, JOB_INDEX, tx.last_insert_rowid())?;
+    }
+    Ok(())
+}
+
+fn put_redactions<'r>(
+    tx: &Connection,
+    source_id: i64,
+    rs: impl Iterator<Item = &'r Redaction>,
+) -> Result<()> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO redaction(source_id, start, \"end\", kind, original) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for r in rs {
+        stmt.execute(params![
+            source_id,
+            r.start as i64,
+            r.end as i64,
+            r.kind,
+            r.original
+        ])?;
     }
     Ok(())
 }

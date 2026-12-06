@@ -396,7 +396,7 @@ fn kill_during_ingest_leaves_no_partial_rows() {
 
 // ---- latency -----------------------------------------------------------------------------
 
-/// A hook call: re-read the whole transcript file, normalise it and ingest (an append of two
+/// A hook call: re-read the whole transcript file, normalise, redact and ingest (an append of two
 /// turns). Run with `--release --ignored`.
 #[test]
 #[ignore = "timing; run with --release"]
@@ -414,11 +414,21 @@ fn hook_append_latency() {
         let t = Instant::now();
         let bytes = std::fs::read(&file).unwrap();
         read.push(t.elapsed());
-        let src = normalise::normalise(Format::ClaudeCode, "t", &bytes, Options::default())
+        let mut src = normalise::normalise(Format::ClaudeCode, "t", &bytes, Options::default())
             .unwrap()
             .remove(0);
         norm.push(t.elapsed());
-        let got = put(c, "personal", &src);
+        // the hook path redacts the whole text before writing
+        let red = rr_core::redact::redact(&mut src, false);
+        let got = ingest::ingest_redacted(
+            c,
+            &ns("personal"),
+            &src,
+            &red,
+            &chunker(),
+            &Dictionary::None,
+        )
+        .unwrap();
         times.push(t.elapsed());
         engine_times.push(t.elapsed() - read[read.len() - 1]);
         assert!(n == 200 || got.outcome == Outcome::Appended);
@@ -451,12 +461,12 @@ fn hook_append_latency() {
         p(0.95),
         times[times.len() - 1]
     );
-    // The engine's share (normalise + write); the file read depends on the OS and disk.
+    // The engine's share (normalise + redact + write); the file read depends on the OS and disk.
     let mut engine: Vec<Duration> = engine_times;
     engine.sort();
     let e95 = engine[engine.len() * 95 / 100];
     eprintln!(
-        "  engine (normalise + write): p50 {:?}, p95 {e95:?}",
+        "  engine (normalise + redact + write): p50 {:?}, p95 {e95:?}",
         engine[engine.len() / 2]
     );
     if !cfg!(debug_assertions) {
