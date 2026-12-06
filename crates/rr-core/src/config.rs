@@ -20,6 +20,30 @@ pub struct Config {
     pub retrieval: Retrieval,
     /// Secret redaction at ingest.
     pub redaction: Redaction,
+    /// BM25 keyword scoring.
+    pub keyword: Keyword,
+}
+
+/// BM25 settings (ADR-0004). The defaults match the reference recipe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Keyword {
+    /// Term-frequency saturation.
+    pub k1: f64,
+    /// Length normalisation, 0 (none) to 1 (full).
+    pub b: f64,
+    /// Leave common English function words out of queries and document lengths.
+    pub stop_words: bool,
+}
+
+impl Default for Keyword {
+    fn default() -> Self {
+        Self {
+            k1: 1.2,
+            b: 0.75,
+            stop_words: true,
+        }
+    }
 }
 
 /// Secret redaction settings (ADR-0012).
