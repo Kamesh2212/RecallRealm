@@ -12,6 +12,7 @@ def test_open_ingest_search(tmp_path):
         assert e.ingest("personal", [{"id": "s1", "text": "I moved to Lisbon.",
                                       "parts": ["I moved to Lisbon."], "speakers": ["user"]}]) == 1
         assert e.search("personal", "where do I live?", 5) == []
+        assert e.delete("personal", "s1") is True
         assert e.delete("personal", "s1") is False
         assert json.loads(e.config_json())["retrieval"]["w_bm25"] == 0.5
     with pytest.raises(RuntimeError, match="closed"):

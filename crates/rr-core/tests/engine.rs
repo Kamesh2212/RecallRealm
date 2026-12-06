@@ -19,6 +19,7 @@ fn open_ingest_search_close() {
             .unwrap()
             .is_empty()
     );
+    assert!(engine.delete("personal", "s1").unwrap());
     assert!(!engine.delete("personal", "s1").unwrap());
     assert!(matches!(
         engine.search("Bad NS", "q", 5, ""),

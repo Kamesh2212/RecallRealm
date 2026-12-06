@@ -20,6 +20,7 @@ use crate::models::{self, Embedder, EmbedderOptions};
 use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
 use crate::redact;
 use crate::store::Store;
+use crate::store::delete;
 use crate::store::ingest::JOB_UNINDEX;
 use crate::store::ingest::{self, Ingested};
 use crate::vectors::{Encoder, Vectors};
@@ -117,7 +118,7 @@ impl Engine {
             None => None,
         };
         tracing::info!(store = %dir.display(), "engine opened");
-        Ok(Self {
+        let engine = Self {
             store,
             config,
             embedder,
@@ -125,7 +126,12 @@ impl Engine {
             keyword_docs: Mutex::new(keyword::DocTable::new()),
             dir,
             _lock: lock,
-        })
+        };
+        // A crash between a deletion's commit and the vector removal leaves work behind.
+        if engine.vectors.is_some() && !delete::pending(engine.store.conn())?.is_empty() {
+            engine.finish_removals()?;
+        }
+        Ok(engine)
     }
 
     /// The configuration in use.
@@ -271,13 +277,31 @@ impl Engine {
         Ok(Vec::new())
     }
 
-    /// Deletes a source and everything derived from it.
-    ///
-    /// Stub until deletion lands (#15): returns whether anything was deleted (never, yet).
+    /// Deletes a source and everything derived from it: every version, its text, spans, chunks,
+    /// redactions, keyword-index entries and vectors (`store::delete`). Returns whether the
+    /// source existed. Without a configured embedder the vector removal waits in
+    /// `pending_vector_removal` until the store is opened with one.
     pub fn delete(&mut self, namespace: &str, source: &str) -> Result<bool> {
         Namespace::new(namespace)?;
-        let _ = source;
-        Ok(false)
+        let d = delete::delete_source(self.store.conn(), namespace, source)?;
+        if !d.chunks.is_empty() {
+            self.finish_removals()?;
+        }
+        Ok(d.found)
+    }
+
+    /// Removes the vectors of deleted chunks, then scrubs the files.
+    fn finish_removals(&self) -> Result<()> {
+        let conn = self.store.conn();
+        if let Some(v) = &self.vectors {
+            let pending = delete::pending(conn)?;
+            if !pending.is_empty() {
+                let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
+                v.remove(conn, &pending)?;
+                delete::clear_pending(conn, &pending)?;
+            }
+        }
+        delete::scrub(conn)
     }
 
     /// Closes the engine and releases the store lock. Dropping it does the same.

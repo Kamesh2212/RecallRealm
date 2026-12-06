@@ -353,11 +353,19 @@ fn put_chunks(
     chunker: &str,
     hashes: &Prefixes,
 ) -> Result<()> {
-    let mut stmt = tx.prepare_cached(
-        "INSERT INTO chunk(id, source_id, span_first, span_last, token_count, chunker, start, \"end\")
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    // Explicit rowids, past every rowid ever used (see `rowid_floor`).
+    let first: i64 = tx.query_row(
+        "SELECT max(coalesce((SELECT max(rowid) FROM chunk), 0),
+                    coalesce((SELECT floor FROM rowid_floor WHERE name = 'chunk'), 0)) + 1",
+        [],
+        |r| r.get(0),
     )?;
-    for c in chunks {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO chunk(rowid, id, source_id, span_first, span_last, token_count, chunker, start, \"end\")
+         VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+    for (i, c) in chunks.iter().enumerate() {
+        let next = first + i as i64;
         let r = c.range();
         let id = ChunkId::derive(ns, hashes.get(r.end), chunker, r.start, r.end);
         stmt.execute(params![
@@ -368,9 +376,10 @@ fn put_chunks(
             c.size as i64,
             chunker,
             r.start as i64,
-            r.end as i64
+            r.end as i64,
+            next
         ])?;
-        add_job(tx, JOB_INDEX, tx.last_insert_rowid())?;
+        add_job(tx, JOB_INDEX, next)?;
     }
     Ok(())
 }

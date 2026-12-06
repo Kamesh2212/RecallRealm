@@ -1,0 +1,400 @@
+//! Deletion (issue #15): a deleted source leaves nothing behind, in the database, its WAL and
+//! shared-memory files, or the vector files. Every test runs twice: with the vector file only
+//! and with the SQLite f16 copy as well. A deterministic fake encoder stands in for the model.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use rr_core::store::{Store, delete};
+use rr_core::vectors::{Encoder, VectorIndex};
+use rr_core::{Config, Document, Engine};
+use rusqlite::Connection;
+
+const DIM: usize = 384;
+
+struct Fake;
+
+fn fake_vector(text: &str) -> Vec<f32> {
+    let mut xof = blake3::Hasher::new().update(text.as_bytes()).finalize_xof();
+    let mut b = [0u8; 2];
+    let v: Vec<f32> = (0..DIM)
+        .map(|_| {
+            xof.fill(&mut b);
+            f32::from(i16::from_le_bytes(b)) / 32768.0
+        })
+        .collect();
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    v.iter().map(|x| x / n).collect()
+}
+
+impl Encoder for Fake {
+    fn dim(&self) -> usize {
+        DIM
+    }
+    fn encode(&self, texts: &[&str]) -> rr_core::Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|t| fake_vector(t)).collect())
+    }
+}
+
+fn config(sqlite_copy: bool, models: &Path) -> Config {
+    let mut c = Config::default();
+    c.models.dir = Some(models.to_string_lossy().into_owned());
+    c.models.download = false;
+    c.chunking.max_chars = 120;
+    c.vectors.sqlite_copy = sqlite_copy;
+    c.redaction.keep_originals = true;
+    c
+}
+
+fn both(test: impl Fn(bool)) {
+    test(false);
+    test(true);
+}
+
+/// 16 hex digits that appear nowhere else: a word whose 8-byte windows identify its source.
+fn word(tag: &str, i: usize) -> String {
+    blake3::hash(format!("{tag}/{i}").as_bytes()).to_hex()[..16].to_owned()
+}
+
+/// A fake AWS access key unique to `tag`.
+fn key(tag: &str) -> String {
+    format!("AKIA{}", word(tag, 999).to_uppercase())
+}
+
+/// A conversation of `turns` parts, each made of words unique to `tag`; the first part also
+/// carries a secret that redaction masks and keeps as an original.
+fn convo(id: &str, tag: &str, turns: usize) -> (Document, Vec<String>) {
+    let mut words = Vec::new();
+    let parts: Vec<String> = (0..turns)
+        .map(|i| {
+            let (a, b) = (word(tag, 2 * i), word(tag, 2 * i + 1));
+            words.extend([a.clone(), b.clone()]);
+            if i == 0 {
+                format!("My key is {} and also {a} then {b}.", key(tag))
+            } else {
+                format!("Turn {i} is about {a} and later {b}.")
+            }
+        })
+        .collect();
+    let doc = Document {
+        id: id.into(),
+        text: parts.join("\n\n"),
+        time: String::new(),
+        speakers: (0..turns)
+            .map(|i| if i % 2 == 0 { "user" } else { "assistant" }.into())
+            .collect(),
+        parts,
+    };
+    (doc, words)
+}
+
+/// Every 8-byte window of the needles, to look for in files.
+fn windows(needles: &[String]) -> BTreeSet<Vec<u8>> {
+    needles
+        .iter()
+        .flat_map(|n| n.as_bytes().windows(8).map(<[u8]>::to_vec))
+        .collect()
+}
+
+/// The files of a store that could hold text, and the number of bytes scanned.
+fn store_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.starts_with("memory.db") || p.extension().is_some_and(|e| e == "rrv")
+        })
+        .collect()
+}
+
+/// Files in `dir` containing any of the windows.
+fn leaks(dir: &Path, wins: &BTreeSet<Vec<u8>>) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in store_files(dir) {
+        let bytes = std::fs::read(&f).unwrap();
+        if wins.iter().any(|w| bytes.windows(8).any(|b| b == &w[..])) {
+            out.push(f.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+fn count(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn chunk_rowids(conn: &Connection) -> Vec<i64> {
+    conn.prepare("SELECT rowid FROM chunk ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn vector_rowids(eng: &Engine) -> Vec<i64> {
+    let v = eng.vectors().unwrap();
+    let mut r: Vec<i64> = v.file().iter().map(|(r, _, _)| r).collect();
+    r.sort_unstable();
+    r
+}
+
+/// Nothing of the store's derived state mentions a chunk that no longer exists.
+fn assert_consistent(eng: &Engine) {
+    let conn = eng.store().conn();
+    let chunks = chunk_rowids(conn);
+    assert_eq!(vector_rowids(eng), chunks, "vector file");
+    let kw: Vec<i64> = conn
+        .prepare("SELECT rowid FROM kw_doc ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(kw, chunks, "keyword index");
+    if eng.vectors().unwrap().sqlite_copy() {
+        let v: Vec<i64> = conn
+            .prepare("SELECT chunk FROM vector ORDER BY chunk")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(v, chunks, "sqlite vector copy");
+    }
+    assert_eq!(
+        count(conn, "SELECT count(*) FROM pending_vector_removal"),
+        0
+    );
+    let report = eng.store().doctor().unwrap();
+    assert!(report.is_ok(), "{:?}", report.findings);
+}
+
+fn keyword_rowids(eng: &Engine, word: &str) -> Vec<i64> {
+    eng.keyword_search("personal", word, 50)
+        .unwrap()
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect()
+}
+
+#[test]
+fn deleting_a_source_leaves_no_trace_in_any_file() {
+    both(|copy| {
+        let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        let (victim, vwords) = convo("victim", "victim", 12);
+        let (keeper, kwords) = convo("keeper", "keeper", 12);
+        eng.ingest("personal", &[victim, keeper]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        assert_consistent(&eng);
+
+        let mut needles = vwords.clone();
+        needles.push(key("victim"));
+        let wins = windows(&needles);
+        // The scan can see text at all: the keyword index holds it in the clear.
+        assert!(!leaks(dir.path(), &wins).is_empty(), "scan finds nothing");
+        let before = keyword_rowids(&eng, &vwords[0]);
+        assert!(!before.is_empty());
+
+        assert!(eng.delete("personal", "victim").unwrap());
+        assert!(!eng.delete("personal", "victim").unwrap());
+
+        assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
+        let conn = eng.store().conn();
+        assert_eq!(count(conn, "SELECT count(*) FROM source"), 1);
+        assert_eq!(count(conn, "SELECT count(*) FROM redaction"), 1); // the keeper's key
+        for t in ["span", "source_block", "chunk"] {
+            let n = count(conn, &format!("SELECT count(*) FROM {t}"));
+            assert!(n > 0, "{t} lost the other source too");
+        }
+        assert!(keyword_rowids(&eng, &vwords[0]).is_empty());
+        assert!(!keyword_rowids(&eng, &kwords[0]).is_empty());
+        assert_consistent(&eng);
+    });
+}
+
+#[test]
+fn searches_never_return_deleted_chunks_and_others_stay_intact() {
+    both(|copy| {
+        let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        let (a, awords) = convo("a", "a", 10);
+        let (b, bwords) = convo("b", "b", 10);
+        eng.ingest("personal", &[a, b]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        let gone: BTreeSet<i64> = chunk_rowids(eng.store().conn()).into_iter().collect();
+        let a_rows: BTreeSet<i64> = awords
+            .iter()
+            .flat_map(|w| keyword_rowids(&eng, w))
+            .collect();
+        assert!(!a_rows.is_empty());
+
+        eng.delete("personal", "a").unwrap();
+
+        let left: BTreeSet<i64> = chunk_rowids(eng.store().conn()).into_iter().collect();
+        let deleted: BTreeSet<i64> = gone.difference(&left).copied().collect();
+        assert!(!deleted.is_empty() && !left.is_empty());
+        for w in awords.iter().chain(&bwords) {
+            for r in keyword_rowids(&eng, w) {
+                assert!(!deleted.contains(&r), "keyword search returned {r}");
+            }
+        }
+        for w in &bwords {
+            assert!(!keyword_rowids(&eng, w).is_empty(), "{w} no longer found");
+        }
+        let v = eng.vectors().unwrap();
+        for q in awords.iter().chain(&bwords) {
+            let hits = v.file().search(&fake_vector(q), 1000, None).unwrap();
+            assert_eq!(hits.len(), left.len());
+            assert!(hits.iter().all(|h| !deleted.contains(&h.rowid)));
+        }
+        drop(v);
+        assert_consistent(&eng);
+    });
+}
+
+#[test]
+fn rowids_keep_growing_after_the_newest_source_is_deleted() {
+    both(|copy| {
+        let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        let (a, _) = convo("a", "a", 6);
+        let (b, _) = convo("b", "b", 6);
+        eng.ingest("personal", &[a, b]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        let old_max = *chunk_rowids(eng.store().conn()).last().unwrap();
+
+        eng.delete("personal", "b").unwrap();
+        let (c, cwords) = convo("c", "c", 6);
+        eng.ingest("personal", &[c]).unwrap();
+        let rows = chunk_rowids(eng.store().conn());
+        let new: Vec<i64> = rows.iter().copied().filter(|&r| r > old_max).collect();
+        assert!(!new.is_empty());
+        assert!(eng.store().doctor().unwrap().is_ok(),);
+        let fake_encoded = {
+            eng.run_jobs_with(&Fake).unwrap();
+            vector_rowids(&eng)
+        };
+        for r in &new {
+            assert!(fake_encoded.contains(r), "chunk {r} was never embedded");
+        }
+        assert!(!keyword_rowids(&eng, &cwords[0]).is_empty());
+        assert_consistent(&eng);
+
+        // Deleting everything and starting over still does not reuse a rowid.
+        let top = *chunk_rowids(eng.store().conn()).last().unwrap();
+        eng.delete("personal", "a").unwrap();
+        eng.delete("personal", "c").unwrap();
+        let (d, _) = convo("d", "d", 3);
+        eng.ingest("personal", &[d]).unwrap();
+        assert!(chunk_rowids(eng.store().conn())[0] > top);
+        eng.run_jobs_with(&Fake).unwrap();
+        assert_consistent(&eng);
+    });
+}
+
+#[test]
+fn deleting_right_after_an_append_leaves_nothing_behind() {
+    both(|copy| {
+        let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut c = config(copy, models.path());
+        c.chunking.max_chars = 250;
+        let mut eng = Engine::open(dir.path(), c).unwrap();
+        let (small, _) = convo("live", "live", 2);
+        eng.ingest("personal", &[small]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        // Append: the old tail chunk is replaced and its `unindex` job is still queued.
+        let (big, words) = convo("live", "live", 9);
+        eng.ingest("personal", &[big]).unwrap();
+        let conn = eng.store().conn();
+        assert!(count(conn, "SELECT count(*) FROM job WHERE kind = 'unindex'") > 0);
+
+        eng.delete("personal", "live").unwrap();
+
+        let conn = eng.store().conn();
+        for t in ["source", "chunk", "kw_doc", "job", "span", "redaction"] {
+            assert_eq!(count(conn, &format!("SELECT count(*) FROM {t}")), 0, "{t}");
+        }
+        assert_eq!(count(conn, "SELECT count(*) FROM kw_stat"), 0);
+        let mut needles = words;
+        needles.push(key("live"));
+        assert_eq!(leaks(dir.path(), &windows(&needles)), Vec::<String>::new());
+        eng.run_jobs_with(&Fake).unwrap();
+        assert_consistent(&eng);
+        assert!(vector_rowids(&eng).is_empty());
+    });
+}
+
+#[test]
+fn every_version_of_a_rewritten_source_is_deleted() {
+    both(|copy| {
+        let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        let (v1, w1) = convo("doc", "v1", 5);
+        let (v2, w2) = convo("doc", "v2", 5); // not an append: a new version
+        eng.ingest("personal", &[v1]).unwrap();
+        eng.ingest("personal", &[v2]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        let conn = eng.store().conn();
+        assert_eq!(count(conn, "SELECT count(*) FROM source"), 2);
+        assert_eq!(count(conn, "SELECT count(*) FROM source_version"), 1);
+
+        assert!(eng.delete("personal", "doc").unwrap());
+
+        let conn = eng.store().conn();
+        for t in [
+            "source",
+            "source_version",
+            "source_block",
+            "chunk",
+            "kw_doc",
+        ] {
+            assert_eq!(count(conn, &format!("SELECT count(*) FROM {t}")), 0, "{t}");
+        }
+        let needles: Vec<String> = w1.into_iter().chain(w2).collect();
+        assert_eq!(leaks(dir.path(), &windows(&needles)), Vec::<String>::new());
+        assert_consistent(&eng);
+    });
+}
+
+#[test]
+fn a_removal_cut_short_by_a_crash_is_finished_on_open() {
+    both(|copy| {
+        let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        let (a, _) = convo("a", "a", 8);
+        let (b, _) = convo("b", "b", 8);
+        eng.ingest("personal", &[a, b]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        drop(eng);
+
+        // The transaction commits, then the process dies before the vectors are removed.
+        let store = Store::open(dir.path().join("memory.db")).unwrap();
+        let d = delete::delete_source(store.conn(), "personal", "a").unwrap();
+        assert!(d.found && !d.chunks.is_empty());
+        assert_eq!(delete::pending(store.conn()).unwrap(), d.chunks);
+        drop(store);
+
+        let eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        assert!(delete::pending(eng.store().conn()).unwrap().is_empty());
+        assert_consistent(&eng);
+    });
+}
+
+#[test]
+fn deleting_without_an_embedder_works_and_waits_for_the_vectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Config::default();
+    c.models.embedder = None;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let (a, words) = convo("a", "a", 6);
+    eng.ingest("personal", &[a]).unwrap();
+    eng.run_jobs().unwrap();
+    assert!(eng.delete("personal", "a").unwrap());
+    assert!(keyword_rowids(&eng, &words[0]).is_empty());
+    assert_eq!(leaks(dir.path(), &windows(&words)), Vec::<String>::new());
+    assert!(!eng.delete("personal", "a").unwrap());
+    assert!(eng.store().doctor().unwrap().is_ok());
+}
