@@ -17,6 +17,7 @@
 //! through the existing `unindex` job.
 
 mod file;
+mod hnsw;
 mod index;
 
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 pub use file::{FREE, VectorFile, purge_file};
+pub use hnsw::{Hnsw, rescore};
 pub use index::{Filter, Hit, Int8Index, VectorIndex, dot};
 
 use crate::codec::Dictionary;

@@ -117,7 +117,7 @@ impl TopK {
     }
 }
 
-fn check_query(query: &[f32], dim: usize) -> Result<()> {
+pub(super) fn check_query(query: &[f32], dim: usize) -> Result<()> {
     if query.len() != dim {
         return Err(Error::Corrupt(format!(
             "query has {} dimensions, the index {dim}",
