@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0001_core.sql"),
     include_str!("migrations/0002_index_state.sql"),
     include_str!("migrations/0003_write_path.sql"),
+    include_str!("migrations/0004_redaction.sql"),
 ];
 
 /// The schema version this engine writes.
