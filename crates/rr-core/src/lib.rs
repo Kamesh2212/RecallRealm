@@ -11,6 +11,7 @@ pub mod engine;
 pub mod error;
 pub mod id;
 pub mod jobs;
+pub mod keyword;
 pub mod normalise;
 pub mod redact;
 pub mod store;

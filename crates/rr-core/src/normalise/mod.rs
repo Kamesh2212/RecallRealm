@@ -39,6 +39,8 @@ pub enum Kind {
     Conversation,
     /// A document.
     Document,
+    /// Source code (also indexed as trigrams, for identifier substrings).
+    Code,
 }
 
 impl Kind {
@@ -47,6 +49,7 @@ impl Kind {
         match self {
             Kind::Conversation => "conversation",
             Kind::Document => "document",
+            Kind::Code => "code",
         }
     }
 }

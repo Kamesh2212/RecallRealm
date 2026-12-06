@@ -17,6 +17,7 @@ use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
 use crate::redact;
 use crate::store::Store;
 use crate::store::ingest::{self, Ingested};
+use crate::{jobs, keyword};
 
 /// A document to ingest: the harness's `Doc`.
 #[derive(Debug, Clone, Default)]
@@ -116,6 +117,18 @@ impl Engine {
         let mut src = src.clone();
         let redactions = redact::redact(&mut src, self.config.redaction.keep_originals);
         ingest::ingest_redacted(conn, ns, &src, &redactions, &chunker, &Dictionary::None)
+    }
+
+    /// Runs the background jobs that are due now (keyword indexing) until none is left. Hooks
+    /// leave this to a worker pool; batch callers (the SDK, the harness) call it after ingest.
+    pub fn run_jobs(&mut self) -> Result<jobs::Stats> {
+        jobs::drain(
+            self.store.conn(),
+            "engine",
+            &keyword::handlers(),
+            crate::store::now_ms(),
+            &jobs::Policy::default(),
+        )
     }
 
     /// Searches `namespace` for `query`, best first, at most `k` hits. `query_time` is the
