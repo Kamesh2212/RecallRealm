@@ -1,0 +1,5 @@
+---
+source: crates/rr-core/tests/ids.rs
+expression: "Namespace::new(\"Bad Name\").unwrap_err().to_string()"
+---
+invalid namespace "Bad Name": only a-z, 0-9, '.', '_' and '-' are allowed

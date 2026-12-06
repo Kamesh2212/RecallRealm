@@ -15,6 +15,17 @@ Outperform MemPalace, the main competitor, on every measurable axis, **without a
 
 It must stay lightweight and run locally with zero external API calls. Like MemPalace, it uses no generative language model anywhere; the only models are small local encoders (embedder, reranker, entity tagger). LLM-based memory systems (Mem0, Zep/Graphiti, Letta and similar) are out of scope.
 
+## Building
+
+The engine is a Rust workspace: `crates/rr-core` (library) and `crates/rr-py` (Python binding,
+`import recallrealm`). CI runs fmt, clippy, tests and a maturin build on Windows, Linux and macOS.
+
+```
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+maturin build --release -m crates/rr-py/Cargo.toml
+```
+
 ## Documents
 
 | Document | What it is |
