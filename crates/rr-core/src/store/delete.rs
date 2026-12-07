@@ -110,20 +110,33 @@ pub fn clear_pending(conn: &Connection, chunks: &[i64]) -> Result<()> {
 
 /// Purges `chunks` from every vector file in `dir` except those in `skip` (the engine's own, which
 /// it purges through its open handles), and from the SQLite vector copy of any model. Deletes every
-/// HNSW index file and resets their marks. Needs no
-/// encoder, so a deletion can finish without an embedder.
+/// HNSW index file and resets their marks. Deletes every vector file set aside as corrupt and
+/// every leftover `.rrv.purge` temp file whole: they are derived data, and a corrupt file cannot be
+/// parsed reliably to purge single records. Needs no encoder, so a deletion can finish without an
+/// embedder.
+///
+/// No `.rrv.purge` file is in flight here: one engine owns the store, and its own purges (which
+/// run before this) have finished.
 pub fn purge_vectors(conn: &Connection, dir: &Path, skip: &[&Path], chunks: &[i64]) -> Result<()> {
+    let mut derived = 0usize;
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == "rrv") && !skip.contains(&path.as_path()) {
             vectors::purge_file(&path, chunks)?;
         }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let Some(name) = name else { continue };
         // An HNSW index keeps the codes of removed vectors in its buffer, so it cannot survive a
         // deletion: it is rebuilt from the (purged) vector file by the next catch-up.
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        if name.is_some_and(|n| n.ends_with(".rri") || n.ends_with(".rri.tmp")) {
+        if name.ends_with(".rri") || name.ends_with(".rri.tmp") {
             std::fs::remove_file(&path)?;
+        } else if name.ends_with(".rrv.purge") || vectors::aside_model(&name).is_some() {
+            std::fs::remove_file(&path)?;
+            derived += 1;
         }
+    }
+    if derived > 0 {
+        tracing::info!(files = derived, "removed aside and purge-temp vector files");
     }
     conn.execute(
         "UPDATE index_state SET high_water = 0 WHERE name LIKE 'hnsw-%'",

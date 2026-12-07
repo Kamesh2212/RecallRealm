@@ -31,5 +31,6 @@ The first draft encrypted each source with its own key and deleted by destroying
 - Deletion is one IMMEDIATE transaction. It flushes queued unindex jobs, unindexes the chunks, cancels their jobs, and records their rowids in `pending_vector_removal`. Then it deletes the sources, and foreign-key cascades remove the rest, including `redaction.original`.
 - Migration 0008 adds `rowid_floor`, so chunk rowids are never reused.
 - After the transaction, every `.rrv` file is rewritten without the deleted vectors (temporary file, fsync, rename) and the `.rri` file is deleted. FTS is optimised and `wal_checkpoint(TRUNCATE)` runs. `secure_delete` is on.
-- Tests scan the database, WAL, shm and `.rrv` files for every 8-byte window of the deleted text, and for the deleted vectors' bytes.
+- Every deletion also deletes whole any vector file set aside as corrupt (`vectors-<id>.rrv.corrupt-*`) and any leftover `.rrv.purge` temp file (#56). They are derived data, and a corrupt file cannot be parsed reliably to purge single records.
+- Tests scan every file in the store directory (since #56; `memory.lock` is only checked to be empty) for every 8-byte window of the deleted text, and for the deleted vectors' bytes.
 - Known limit: migration backups (`memory.db.v<N>-*`) keep the old text.
