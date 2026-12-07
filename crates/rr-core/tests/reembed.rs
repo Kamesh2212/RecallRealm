@@ -675,3 +675,180 @@ fn switching_to_a_third_model_replaces_the_build() {
     assert_search(&eng, &third, &doc_text("a", 7), 10);
     assert_eq!(model_files(dir.path()), vec![format!("vectors-{c}.rrv")]);
 }
+
+// ---- step 5: deletion and unindex during a build ----
+
+fn rowids_of(eng: &Engine, identity: &str) -> Vec<i64> {
+    eng.store()
+        .conn()
+        .prepare(
+            "SELECT c.rowid FROM chunk c JOIN source s ON s.id = c.source_id
+             WHERE s.identity = ?1",
+        )
+        .unwrap()
+        .query_map([identity], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// 16-byte windows of the f16 encoding of `v`, as a vector file stores it.
+fn f16_windows(v: &[f32]) -> Vec<Vec<u8>> {
+    let bytes: Vec<u8> = v
+        .iter()
+        .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+        .collect();
+    [0, 128, 512]
+        .iter()
+        .map(|&at| bytes[at..at + 16].to_vec())
+        .collect()
+}
+
+fn windows_in(path: &Path, wins: &[Vec<u8>]) -> usize {
+    let bytes = std::fs::read(path).unwrap();
+    wins.iter()
+        .filter(|w| bytes.windows(16).any(|b| b == &w[..]))
+        .count()
+}
+
+/// A conversation of `turns` short turns.
+fn convo(id: &str, turns: usize) -> Document {
+    let parts: Vec<String> = (0..turns)
+        .map(|i| format!("Turn {i} of {id}, about subject {}.", i * 11))
+        .collect();
+    Document {
+        id: id.into(),
+        text: parts.join(
+            "
+
+",
+        ),
+        speakers: (0..turns)
+            .map(|i| if i % 2 == 0 { "user" } else { "assistant" }.into())
+            .collect(),
+        parts,
+        ..Document::default()
+    }
+}
+
+fn chunk_texts(eng: &Engine, rowids: &[i64]) -> Vec<String> {
+    let conn = eng.store().conn();
+    rowids
+        .iter()
+        .map(|&r| {
+            let (src, start, end): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT source_id, start, \"end\" FROM chunk WHERE rowid = ?1",
+                    [r],
+                    |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)),
+                )
+                .unwrap();
+            rr_core::store::text::read_range(
+                conn,
+                src,
+                start as usize,
+                end as usize,
+                &rr_core::codec::Dictionary::None,
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn delete_and_unindex_reach_both_models() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = config(models.path(), "bge-small");
+    c.chunking.max_chars = 120;
+    let mut eng = Engine::open(dir.path(), c.clone()).unwrap();
+    // "gone" is deleted; "edited" grows, which re-cuts its last chunk (the replaced chunk goes by
+    // the `unindex` job).
+    eng.ingest("ns", &[convo("gone", 4), convo("edited", 2)])
+        .unwrap();
+    eng.ingest("ns", &docs("a", 0..200)).unwrap();
+    eng.run_jobs_with(&Fake::a()).unwrap();
+    drop(eng);
+    c.models.embedder = Some("bge-base".into());
+    c.vectors.reembed_budget = 50;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let (a, b) = (Fake::a(), Fake::b());
+    eng.run_jobs_with_models(&a, &b).unwrap();
+    assert_eq!(building(&eng).unwrap().done, 50);
+    let conn = eng.store().conn();
+    let (a_id, b_id) = (model_id(conn, "bge-small"), model_id(conn, "bge-base"));
+
+    let deleted = rowids_of(&eng, "gone");
+    let before = rowids_of(&eng, "edited");
+    let deleted_texts = chunk_texts(&eng, &deleted);
+    for r in deleted.iter().chain(&before) {
+        assert!(eng.vectors().unwrap().file().contains(*r));
+        assert!(eng.building_vectors().unwrap().file().contains(*r));
+    }
+    let wins_a: Vec<Vec<u8>> = deleted_texts
+        .iter()
+        .flat_map(|t| f16_windows(&a.vector(t)))
+        .collect();
+    let wins_b: Vec<Vec<u8>> = deleted_texts
+        .iter()
+        .flat_map(|t| f16_windows(&b.vector(t)))
+        .collect();
+    let (file_a, file_b) = (
+        dir.path().join(format!("vectors-{a_id}.rrv")),
+        dir.path().join(format!("vectors-{b_id}.rrv")),
+    );
+    assert_eq!(windows_in(&file_a, &wins_a), wins_a.len());
+    assert_eq!(windows_in(&file_b, &wins_b), wins_b.len());
+
+    assert!(eng.delete("ns", "gone").unwrap());
+    eng.ingest("ns", &[convo("edited", 6)]).unwrap();
+    let after = rowids_of(&eng, "edited");
+    let replaced: Vec<i64> = before
+        .iter()
+        .copied()
+        .filter(|r| !after.contains(r))
+        .collect();
+    assert!(!replaced.is_empty(), "the edit replaces chunks");
+    let removed: Vec<i64> = deleted.iter().chain(&replaced).copied().collect();
+    eng.run_jobs_with_models(&a, &b).unwrap();
+    assert!(building(&eng).is_some(), "still building");
+
+    // Deletion rewrote both vector files without the deleted vectors.
+    assert_eq!(windows_in(&file_a, &wins_a), 0);
+    assert_eq!(windows_in(&file_b, &wins_b), 0);
+    // Neither model holds or returns the removed chunks.
+    for r in &removed {
+        assert!(!eng.vectors().unwrap().file().contains(*r), "{r}");
+        assert!(!eng.building_vectors().unwrap().file().contains(*r), "{r}");
+    }
+    for t in &deleted_texts {
+        let hits = eng.vector_search_vec(&a.vector(t), 200).unwrap();
+        assert!(hits.iter().all(|h| !removed.contains(&h.rowid)));
+        let hits = eng
+            .building_vectors()
+            .unwrap()
+            .search(&b.vector(t), 200, None)
+            .unwrap();
+        assert!(hits.iter().all(|h| !removed.contains(&h.rowid)));
+    }
+    // The build completes without them.
+    while building(&eng).is_some() {
+        eng.run_jobs_with_models(&a, &b).unwrap();
+    }
+    let v = eng.vectors().unwrap();
+    assert_eq!(v.model_id(), b_id);
+    for r in &removed {
+        assert!(!v.file().contains(*r));
+    }
+}
+
+#[test]
+fn reembed_budget_zero_builds_in_one_run() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut eng = changed_store_with(dir.path(), models.path(), 500, &|c| {
+        c.vectors.reembed_budget = 0;
+    });
+    let b = Fake::b();
+    eng.run_jobs_with_models(&Fake::a(), &b).unwrap();
+    assert_eq!(b.encoded.get(), 500);
+    assert!(building(&eng).is_none());
+}
