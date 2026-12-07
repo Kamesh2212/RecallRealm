@@ -19,7 +19,7 @@ pub mod store;
 pub mod vectors;
 
 pub use config::Config;
-pub use engine::{Document, Engine, Hit};
+pub use engine::{BuildProgress, Document, EmbedderStatus, Engine, Hit};
 pub use error::{Error, Result};
 
 /// The engine version, as built.

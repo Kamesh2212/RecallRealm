@@ -5,8 +5,8 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
-use rr_core::vectors::{self, EmbedderState, Encoder};
-use rr_core::{Config, Document, Engine};
+use rr_core::vectors::{self, EmbedderState, Encoder, VectorIndex};
+use rr_core::{BuildProgress, Config, Document, EmbedderStatus, Engine, Error};
 use rusqlite::Connection;
 
 /// A deterministic fake encoder of dimension `dim`; `salt` makes two models of the same
@@ -28,7 +28,7 @@ impl Fake {
     fn a() -> Self {
         Self::new(384, "a")
     }
-    #[allow(dead_code)] // used from step 2 on
+    #[allow(dead_code)] // used from step 3 on
     fn b() -> Self {
         Self::new(768, "b")
     }
@@ -163,6 +163,13 @@ fn no_embedder_changes_nothing() {
     eng.ingest("ns", &docs("a", 0..5)).unwrap();
     eng.run_jobs().unwrap();
     assert_eq!(state(&eng), None);
+    assert!(eng.embedder_status().unwrap().is_none());
+    assert!(eng.vector_search("x", 5).unwrap().is_empty());
+    assert!(
+        eng.vector_search_vec(&Fake::a().vector("x"), 5)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -200,4 +207,87 @@ fn gc_removes_only_other_models() {
         index_state_names(eng.store().conn()),
         vec![format!("vector:{a}")]
     );
+}
+
+// ---- step 2: two models ----
+
+/// A store with `n` documents embedded by bge-small (fake A), reopened with bge-base configured.
+fn changed_store(dir: &Path, models: &Path, n: usize) -> Engine {
+    let mut eng = Engine::open(dir, config(models, "bge-small")).unwrap();
+    eng.ingest("ns", &docs("a", 0..n)).unwrap();
+    eng.run_jobs_with(&Fake::a()).unwrap();
+    drop(eng);
+    Engine::open(dir, config(models, "bge-base")).unwrap()
+}
+
+#[test]
+fn a_model_change_opens_both_models() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let eng = changed_store(dir.path(), models.path(), 30);
+    let conn = eng.store().conn();
+    let (a, b) = (model_id(conn, "bge-small"), model_id(conn, "bge-base"));
+    assert_eq!(
+        state(&eng),
+        Some(EmbedderState {
+            active: a,
+            building: Some(b)
+        })
+    );
+    assert_eq!(
+        eng.embedder_status().unwrap(),
+        Some(EmbedderStatus {
+            active: a,
+            building: Some(BuildProgress {
+                model: b,
+                done: 0,
+                total: 30
+            })
+        })
+    );
+    // The configured embedder is the new model; search uses the old one's vectors.
+    assert_eq!(eng.embedder().unwrap().1, b);
+    assert_eq!(eng.vectors().unwrap().model_id(), a);
+    assert_eq!(eng.vectors().unwrap().file().dim(), 384);
+    let bv = eng.building_vectors().unwrap();
+    assert_eq!(
+        (bv.model_id(), bv.file().dim(), bv.file().len()),
+        (b, 768, 0)
+    );
+    drop(bv);
+    let q = Fake::a().vector(&doc_text("a", 3));
+    let hits = eng.vector_search_vec(&q, 5).unwrap();
+    assert_eq!(hits.len(), 5);
+    assert_eq!(
+        hits,
+        eng.vectors().unwrap().file().search(&q, 5, None).unwrap()
+    );
+    // The real (uninstalled) active model is tried for a text query, and fails as a load error.
+    let err = eng.vector_search("hello", 5).unwrap_err();
+    assert!(err.to_string().contains("downloads are off"), "{err}");
+}
+
+#[test]
+fn unloadable_active_model_reports_an_error() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    drop(changed_store(dir.path(), models.path(), 10));
+    {
+        let conn = Connection::open(dir.path().join("memory.db")).unwrap();
+        conn.execute(
+            "UPDATE model SET name = 'retired-model' WHERE name = 'bge-small'",
+            [],
+        )
+        .unwrap();
+    }
+    let eng = Engine::open(dir.path(), config(models.path(), "bge-base")).unwrap();
+    let err = eng.vector_search("hello", 5).unwrap_err();
+    match &err {
+        Error::Model { model, detail } => {
+            assert!(model.contains("retired-model"), "{model}");
+            assert!(detail.contains("re-embedding in progress"), "{detail}");
+        }
+        other => panic!("expected Error::Model, got {other}"),
+    }
+    // The vectors are still there, and searchable with an encoded query.
+    let q = Fake::a().vector(&doc_text("a", 3));
+    assert_eq!(eng.vector_search_vec(&q, 3).unwrap().len(), 3);
 }

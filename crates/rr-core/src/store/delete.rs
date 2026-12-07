@@ -108,19 +108,14 @@ pub fn clear_pending(conn: &Connection, chunks: &[i64]) -> Result<()> {
     Ok(())
 }
 
-/// Purges `chunks` from every vector file in `dir` except `skip` (the engine's own, which it
-/// purges through its open handle), and from the SQLite vector copy of any model. Deletes every
+/// Purges `chunks` from every vector file in `dir` except those in `skip` (the engine's own, which
+/// it purges through its open handles), and from the SQLite vector copy of any model. Deletes every
 /// HNSW index file and resets their marks. Needs no
 /// encoder, so a deletion can finish without an embedder.
-pub fn purge_vectors(
-    conn: &Connection,
-    dir: &Path,
-    skip: Option<&Path>,
-    chunks: &[i64],
-) -> Result<()> {
+pub fn purge_vectors(conn: &Connection, dir: &Path, skip: &[&Path], chunks: &[i64]) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "rrv") && Some(path.as_path()) != skip {
+        if path.extension().is_some_and(|e| e == "rrv") && !skip.contains(&path.as_path()) {
             vectors::purge_file(&path, chunks)?;
         }
         // An HNSW index keeps the codes of removed vectors in its buffer, so it cannot survive a
