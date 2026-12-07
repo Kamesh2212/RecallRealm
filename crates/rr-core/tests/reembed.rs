@@ -440,3 +440,238 @@ fn run_jobs_with_one_encoder_does_not_build() {
     assert_eq!(building(&eng).unwrap().done, 0);
     assert_search(&eng, &Fake::a(), &doc_text("n", 1), 5);
 }
+
+// ---- step 4: crashes and config changes ----
+
+/// Encodes like [`Fake::b`] until its `stop_at`-th call, where it writes `marker` and parks
+/// forever (the parent kills the process there).
+struct Parking {
+    inner: Fake,
+    calls: Cell<usize>,
+    stop_at: usize,
+    marker: PathBuf,
+}
+
+impl Encoder for Parking {
+    fn dim(&self) -> usize {
+        self.inner.dim
+    }
+    fn encode(&self, texts: &[&str]) -> rr_core::Result<Vec<Vec<f32>>> {
+        self.calls.set(self.calls.get() + 1);
+        if self.calls.get() == self.stop_at {
+            std::fs::write(&self.marker, b"x").unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        self.inner.encode(texts)
+    }
+}
+
+fn kill_config(models: &Path) -> Config {
+    let mut c = config(models, "bge-base");
+    c.vectors.reembed_budget = 0;
+    c
+}
+
+#[test]
+fn reembed_kill_child() {
+    // Run only as the child of `kill_mid_build_resumes_from_the_mark`.
+    let (Ok(dir), Ok(models), Ok(marker)) = (
+        std::env::var("RR_REEMBED_DIR"),
+        std::env::var("RR_REEMBED_MODELS"),
+        std::env::var("RR_REEMBED_MARKER"),
+    ) else {
+        return;
+    };
+    let mut eng = Engine::open(&dir, kill_config(Path::new(&models))).unwrap();
+    let parking = Parking {
+        inner: Fake::b(),
+        calls: Cell::new(0),
+        stop_at: 3,
+        marker: marker.into(),
+    };
+    eng.run_jobs_with_models(&Fake::a(), &parking).unwrap();
+    unreachable!("the build parks in its third batch");
+}
+
+#[test]
+fn kill_mid_build_resumes_from_the_mark() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let marker = dir.path().join("paused");
+    let total = {
+        let eng = changed_store(dir.path(), models.path(), 300);
+        building(&eng).unwrap().total
+    };
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "reembed_kill_child", "--nocapture"])
+        .env("RR_REEMBED_DIR", dir.path())
+        .env("RR_REEMBED_MODELS", models.path())
+        .env("RR_REEMBED_MARKER", &marker)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // The child has committed two batches and parked in the third; wait for that, not a time.
+    while !marker.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the child exited before pausing"
+        );
+        std::thread::yield_now();
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let mut eng = Engine::open(dir.path(), kill_config(models.path())).unwrap();
+    let p = building(&eng).expect("still building after the kill");
+    assert_eq!(p.done, 2 * vectors::BATCH, "resumes from the saved mark");
+    let mark = vectors::high_water(eng.store().conn(), p.model).unwrap();
+    let b = Fake::b();
+    eng.run_jobs_with_models(&Fake::a(), &b).unwrap();
+    assert_eq!(
+        b.encoded.get(),
+        total - p.done,
+        "only the chunks above the mark"
+    );
+    assert!(building(&eng).is_none());
+    let v = eng.vectors().unwrap();
+    assert_eq!(v.file().len(), total);
+    assert!(v.file().iter().filter(|r| r.0 <= mark).count() == p.done);
+    drop(v);
+    assert_search(&eng, &b, &doc_text("a", 299), 10);
+}
+
+#[test]
+fn kill_after_swap_commit_is_cleaned_on_open() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tweak = |c: &mut Config| {
+        c.vectors.sqlite_copy = true;
+        c.vectors.hnsw_min = 10;
+    };
+    let mut eng = changed_store_with(dir.path(), models.path(), 30, &tweak);
+    let conn = eng.store().conn();
+    let (a, b) = (model_id(conn, "bge-small"), model_id(conn, "bge-base"));
+    let old_files = model_files(dir.path());
+    let saved: Vec<(String, Vec<u8>)> = old_files
+        .iter()
+        .filter(|n| n.contains(&format!("-{a}.")))
+        .map(|n| (n.clone(), std::fs::read(dir.path().join(n)).unwrap()))
+        .collect();
+    assert_eq!(saved.len(), 2);
+    let copy_rows: i64 = conn
+        .query_row("SELECT count(*) FROM vector WHERE model = ?1", [a], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    eng.run_jobs_with_models(&Fake::a(), &Fake::b()).unwrap();
+    assert!(building(&eng).is_none());
+    drop(eng);
+    // Put back what the swap's cleanup removed: the state after a crash right after the commit.
+    for (n, bytes) in &saved {
+        std::fs::write(dir.path().join(n), bytes).unwrap();
+    }
+    {
+        let conn = Connection::open(dir.path().join("memory.db")).unwrap();
+        conn.execute(
+            "INSERT INTO index_state(name, high_water, updated_at) VALUES (?1, 30, 0), (?2, 30, 0)",
+            [format!("vector:{a}"), format!("hnsw-{a}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vector(model, chunk, chunker, v) SELECT ?1, chunk, chunker, v FROM vector",
+            [a],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM vector WHERE model = ?1", [a], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, copy_rows);
+    }
+    let mut c = config(models.path(), "bge-base");
+    tweak(&mut c);
+    let eng = Engine::open(dir.path(), c).unwrap();
+    assert_eq!(
+        model_files(dir.path()),
+        vec![format!("hnsw-{b}.rri"), format!("vectors-{b}.rrv")]
+    );
+    let conn = eng.store().conn();
+    assert_eq!(
+        index_state_names(conn),
+        vec![format!("hnsw-{b}"), format!("vector:{b}")]
+    );
+    let left: i64 = conn
+        .query_row("SELECT count(*) FROM vector WHERE model <> ?1", [b], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// A store mid-build: bge-small active, bge-base built for 50 of 120 chunks.
+fn half_built(dir: &Path, models: &Path) -> (i64, i64) {
+    let mut eng = changed_store_with(dir, models, 120, &|c| c.vectors.reembed_budget = 50);
+    eng.run_jobs_with_models(&Fake::a(), &Fake::b()).unwrap();
+    let p = building(&eng).unwrap();
+    assert_eq!(p.done, 50);
+    let conn = eng.store().conn();
+    (model_id(conn, "bge-small"), p.model)
+}
+
+#[test]
+fn switching_back_abandons_the_build() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _) = half_built(dir.path(), models.path());
+    let mut eng = Engine::open(dir.path(), config(models.path(), "bge-small")).unwrap();
+    assert_eq!(
+        state(&eng),
+        Some(EmbedderState {
+            active: a,
+            building: None
+        })
+    );
+    assert!(eng.building_vectors().is_none());
+    assert_eq!(model_files(dir.path()), vec![format!("vectors-{a}.rrv")]);
+    assert_eq!(
+        index_state_names(eng.store().conn()),
+        vec![format!("vector:{a}")]
+    );
+    eng.ingest("ns", &docs("n", 0..2)).unwrap();
+    eng.run_jobs_with(&Fake::a()).unwrap();
+    assert_search(&eng, &Fake::a(), &doc_text("n", 1), 10);
+}
+
+#[test]
+fn switching_to_a_third_model_replaces_the_build() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = half_built(dir.path(), models.path());
+    let mut eng = Engine::open(dir.path(), config(models.path(), "minilm")).unwrap();
+    let c = model_id(eng.store().conn(), "minilm");
+    assert_eq!(
+        state(&eng),
+        Some(EmbedderState {
+            active: a,
+            building: Some(c)
+        })
+    );
+    assert!(
+        !model_files(dir.path())
+            .iter()
+            .any(|n| n.contains(&format!("-{b}.")))
+    );
+    assert!(
+        !index_state_names(eng.store().conn())
+            .iter()
+            .any(|n| n.ends_with(&format!("{b}")))
+    );
+    let p = building(&eng).unwrap();
+    assert_eq!((p.model, p.done), (c, 0), "the third model starts from 0");
+    let third = Fake::new(384, "c");
+    eng.run_jobs_with_models(&Fake::a(), &third).unwrap();
+    assert!(building(&eng).is_none());
+    assert_eq!(eng.vectors().unwrap().model_id(), c);
+    assert_search(&eng, &third, &doc_text("a", 7), 10);
+    assert_eq!(model_files(dir.path()), vec![format!("vectors-{c}.rrv")]);
+}
