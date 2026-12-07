@@ -15,6 +15,7 @@ pub mod keyword;
 pub mod models;
 pub mod normalise;
 pub mod redact;
+pub mod retrieval;
 pub mod store;
 pub mod vectors;
 
