@@ -1,6 +1,6 @@
 # ADR-0004: Keyword search — contentless SQLite FTS5
 
-**Status:** Accepted (amended in review, issue #1)
+**Status:** Accepted (amended in review, issue #1); implemented by #19
 
 ## Context
 BM25 is essential for names, identifiers, code symbols and rare terms. MemPalace stores each chunk's text twice: once as the document, once in the full-text content table.
@@ -20,7 +20,8 @@ The first draft chose FTS5 *external content*. Review found two problems with it
 - No duplicated text, and deletion works without the original text.
 - If benchmarks show FTS5 is a latency bottleneck at 1M chunks, switch to **Tantivy** behind a `KeywordIndex` trait. Tantivy is rebuildable from SQLite like every other index.
 
-## Implementation notes (#19 scale fix)
+## Implementation notes (issue #19, scale fix in #50)
+- Parity: keyword search uses two contentless FTS5 tables, `kw` and `kw_code`. On LoCoMo (1,986 questions) rankings are identical to the Python recipe's BM25, with a maximum score difference of 7e-15.
 - A search reads the FTS5 postings alone (`kw_instance` by term) and groups occurrences into (chunk, term frequency) in Rust. Each chunk's namespace and lengths come from `keyword::DocTable`, an in-memory copy of `kw_doc` that the engine keeps between searches (`Engine::keyword_search`). It loads the rows added since its last refresh (`kw_doc.seq`) and everything again after a removal (`kw_gen.removed`). Scores go into a dense accumulator by rowid.
 - Synthetic worst case (100k chunks in one namespace, 400-word Zipf vocabulary, so every query term hits a large share of chunks), measured with the bench grid running alongside: p50 31 → 10.5 ms and p95 70 → 36 ms. Reading the postings alone takes p95 19 ms under the same load, so FTS5's per-occurrence `fts5vocab` read is now most of the cost. LoCoMo parity is unchanged (identical rankings, max score difference 7e-15).
 - If #23 measures this as the bottleneck at 1M chunks, the next step is the Tantivy (or in-memory postings) path above. An in-memory postings prototype ran these queries at p95 0.12 ms at 100k.

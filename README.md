@@ -2,7 +2,17 @@
 
 A local-first memory system for people and AI agents. It combines semantic, episodic, temporal, associative, contextual and procedural memory over one store of original, word-for-word evidence.
 
-**Status:** design approval ([#1](https://github.com/Kamesh2212/RecallRealm/issues/1)) and benchmark harness ([bench/](bench/)). Core engine work is planned in issues #2–#31.
+**Status:** design approved ([#1](https://github.com/Kamesh2212/RecallRealm/issues/1)) and benchmark harness ([bench/](bench/)) in place. Built and merged in the engine (`rr-core`):
+
+- canonical SQLite store and migrations ([#8](https://github.com/Kamesh2212/RecallRealm/issues/8), [#10](https://github.com/Kamesh2212/RecallRealm/issues/10)); normalisers ([#11](https://github.com/Kamesh2212/RecallRealm/issues/11)); chunker ([#12](https://github.com/Kamesh2212/RecallRealm/issues/12));
+- ingest ([#13](https://github.com/Kamesh2212/RecallRealm/issues/13), [PR #42](https://github.com/Kamesh2212/RecallRealm/pull/42)); redaction ([#14](https://github.com/Kamesh2212/RecallRealm/issues/14), [PR #43](https://github.com/Kamesh2212/RecallRealm/pull/43)); job runner ([#16](https://github.com/Kamesh2212/RecallRealm/issues/16), [PR #44](https://github.com/Kamesh2212/RecallRealm/pull/44));
+- ONNX embedder and model catalogue ([#17](https://github.com/Kamesh2212/RecallRealm/issues/17), [PR #47](https://github.com/Kamesh2212/RecallRealm/pull/47)); vector storage ([#18](https://github.com/Kamesh2212/RecallRealm/issues/18), [PR #48](https://github.com/Kamesh2212/RecallRealm/pull/48));
+- keyword index ([#19](https://github.com/Kamesh2212/RecallRealm/issues/19), [PR #45](https://github.com/Kamesh2212/RecallRealm/pull/45); scale fix [PR #50](https://github.com/Kamesh2212/RecallRealm/pull/50)); exact vector search ([#20](https://github.com/Kamesh2212/RecallRealm/issues/20), [PR #49](https://github.com/Kamesh2212/RecallRealm/pull/49));
+- HNSW vector index ([#21](https://github.com/Kamesh2212/RecallRealm/issues/21), [PR #52](https://github.com/Kamesh2212/RecallRealm/pull/52));
+- real deletion ([#15](https://github.com/Kamesh2212/RecallRealm/issues/15), [PR #51](https://github.com/Kamesh2212/RecallRealm/pull/51));
+- re-embedding on model change ([#22](https://github.com/Kamesh2212/RecallRealm/issues/22), [PR #53](https://github.com/Kamesh2212/RecallRealm/pull/53)).
+
+Remaining engine work is planned in issues #2–#31.
 
 ## Goal
 

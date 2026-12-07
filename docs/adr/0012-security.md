@@ -1,6 +1,6 @@
 # ADR-0012: Security and privacy baseline
 
-**Status:** Accepted (amended in review, issue #1)
+**Status:** Accepted (amended in review, issue #1); implemented by #14, #15
 
 ## Context
 Transcripts contain secrets, personal data, and text that can try to instruct agents. The project report leaves security as an open question.
@@ -23,3 +23,13 @@ The first draft encrypted each source with its own key and deleted by destroying
 - Immutable evidence and the user's right to delete both hold: nothing is changed in place, and only the user deletes.
 - No per-read decryption cost in the first release.
 - Deletion is verified by a test that scans the database, WAL and index files for fragments of the deleted text.
+
+## Implementation notes (issue #14)
+- Redaction catches 620 of 620 secrets in the test set, with no false alarms. A 200-draw sweep caught 6,192 of 6,200. Hook append takes p95 4.9 ms.
+
+## Implementation notes (issue #15)
+- Deletion is one IMMEDIATE transaction. It flushes queued unindex jobs, unindexes the chunks, cancels their jobs, and records their rowids in `pending_vector_removal`. Then it deletes the sources, and foreign-key cascades remove the rest, including `redaction.original`.
+- Migration 0008 adds `rowid_floor`, so chunk rowids are never reused.
+- After the transaction, every `.rrv` file is rewritten without the deleted vectors (temporary file, fsync, rename) and the `.rri` file is deleted. FTS is optimised and `wal_checkpoint(TRUNCATE)` runs. `secure_delete` is on.
+- Tests scan the database, WAL, shm and `.rrv` files for every 8-byte window of the deleted text, and for the deleted vectors' bytes.
+- Known limit: migration backups (`memory.db.v<N>-*`) keep the old text.

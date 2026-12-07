@@ -67,6 +67,8 @@ Built in phase 0. Each set has ground-truth evidence spans, so recall and precis
 | Cold start of the daemon | measure | ≤ 300 ms excluding model load |
 | Index rebuild time per 100k chunks | measure | lower than MemPalace |
 
+**Measured (engine).** Search p95 at 1M chunks, no reranker, vector stage only (full pipeline measured in #29): 3.1 ms unfiltered and about 74 ms worst filtered, against the target of ≤ 100 ms. Targets are unchanged. Source: [ADR-0003](../adr/0003-vector-index.md), implementation notes for #21.
+
 ## 4. Efficiency
 
 | Measure | Target |

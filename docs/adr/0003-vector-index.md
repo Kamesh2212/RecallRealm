@@ -1,6 +1,6 @@
 # ADR-0003: Vector index — usearch sidecar, exact search fallback
 
-**Status:** Accepted (amended in review, issue #1) — quantisation and storage defaults confirmed by issue #30
+**Status:** Accepted (amended in review, issue #1) — quantisation and storage defaults confirmed by issue #30; implemented by #18, #20, #21
 
 ## Context
 Approximate nearest-neighbour search is the hottest part of retrieval. MemPalace's HNSW index can drift from its SQLite metadata and must then fall back to BM25. Vectors also dominate disk and RAM.
@@ -38,3 +38,10 @@ Approximate nearest-neighbour search is the hottest part of retrieval. MemPalace
 - `Int8Index` holds int8 codes with one scale per vector (half the memory of f16), built from the vector file, for the footprint decision in #30.
 - The filter predicate runs inside the scan, so a filter that keeps 1 row in 100 still returns the best `k` of those rows.
 - Measured (release, one thread, 384 dimensions, k = 10): f16 p50 1.8 ms / p95 2.7 ms at 10k vectors and 18.7 / 28.2 ms at 100k; int8 1.1 / 1.5 ms and 11.0 / 14.8 ms. On a clustered corpus int8 recall@10 against f16 is at least 0.95. Against numpy brute force over the same f16 values, 100 of 100 queries gave identical ranked lists at 20k vectors (`tests/search.rs`, `bench/scripts/exact_topk.py`).
+
+## Implementation notes (issue #21)
+- The HNSW index is usearch with int8 codes, inner product, M = 16 and expansion_add 128. Search rescores the top candidates with the f16 values from the `.rrv` file (`hnsw_oversample` 8). Its file `hnsw-<model id>.rri` has a 32-byte header with the high-water mark and a BLAKE3 check, then the usearch buffer. The buffer is loaded into RAM; mmap is not used yet, and #30 decides footprint and mmap.
+- On open, the index is loaded and caught up from the `.rrv` log using the lower of its own mark and the mark in SQLite (`index_state` `hnsw-<model>`). No re-embedding is needed. Every search also requires the row to be live in the `.rrv` file.
+- Routing: exact search below `hnsw_min` (20,000 vectors), or when a filter keeps less than `exact_share` (0.5) of the store. Filtered HNSW search uses a search list of 8,192. The index saves every `hnsw_save_every` (10,000) adds; close saves only when at least 1,000 adds are unsaved.
+- Deletion deletes the `.rri` file, because usearch keeps removed codes. Search stays exact until the index is rebuilt.
+- Measured on 1M synthetic vectors: recall@100 0.994 and p95 3.1 ms unfiltered. Worst filtered p95 is about 74 ms (filter keeps 50–60%). On 120k real bge-small vectors recall is 0.992. Build takes 87–135 s, the file is 533 MB, RSS grows by 635 MB, and open takes 0.6–2 s.
