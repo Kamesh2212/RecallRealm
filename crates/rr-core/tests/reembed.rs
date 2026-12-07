@@ -179,8 +179,15 @@ fn gc_removes_only_other_models() {
         let mut eng = Engine::open(dir.path(), config(models.path(), "bge-small")).unwrap();
         eng.ingest("ns", &docs("a", 0..10)).unwrap();
         eng.run_jobs_with(&Fake::a()).unwrap();
+        let a = model_id(eng.store().conn(), "bge-small");
+        // A kept model's file set aside as corrupt stays.
+        std::fs::write(
+            path_of(dir.path(), &format!("vectors-{a}.rrv.corrupt-1")),
+            b"x",
+        )
+        .unwrap();
     }
-    // Leftovers of a model id the state does not name, and a file set aside as corrupt.
+    // Leftovers of a model id the state does not name, including a file set aside as corrupt.
     for name in [
         "vectors-77.rrv",
         "vectors-77.rrv.purge",
@@ -202,7 +209,8 @@ fn gc_removes_only_other_models() {
     let eng = Engine::open(dir.path(), config(models.path(), "bge-small")).unwrap();
     let a = model_id(eng.store().conn(), "bge-small");
     assert_eq!(model_files(dir.path()), vec![format!("vectors-{a}.rrv")]);
-    assert!(path_of(dir.path(), "vectors-77.rrv.corrupt-1").exists());
+    assert!(!path_of(dir.path(), "vectors-77.rrv.corrupt-1").exists());
+    assert!(path_of(dir.path(), &format!("vectors-{a}.rrv.corrupt-1")).exists());
     assert_eq!(
         index_state_names(eng.store().conn()),
         vec![format!("vector:{a}")]

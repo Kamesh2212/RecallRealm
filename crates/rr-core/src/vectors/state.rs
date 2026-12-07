@@ -58,9 +58,20 @@ fn file_model(name: &str) -> Option<i64> {
         .and_then(|id| id.parse().ok())
 }
 
+/// The model id of a vector file set aside as corrupt (`vectors-<id>.rrv.corrupt-<digits>`).
+/// Aside files are derived data: deletion and [`gc`] remove them whole.
+pub fn aside_model(name: &str) -> Option<i64> {
+    let (id, ms) = name.strip_prefix("vectors-")?.split_once(".rrv.corrupt-")?;
+    if ms.is_empty() || !ms.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
+}
+
 /// Removes every model's vectors except those of `keep`: their vector and HNSW files (and the
 /// temporary files of an interrupted write), their `vector` rows and their `index_state` rows.
-/// Returns how many files were removed. Files set aside as corrupt are left for the user.
+/// Returns how many files were removed. Their vector files set aside as corrupt are removed too;
+/// those of kept models stay.
 pub fn gc(conn: &Connection, dir: &Path, keep: &[i64]) -> Result<usize> {
     let mut removed = 0;
     for entry in std::fs::read_dir(dir)? {
@@ -68,7 +79,7 @@ pub fn gc(conn: &Connection, dir: &Path, keep: &[i64]) -> Result<usize> {
         let model = path
             .file_name()
             .and_then(|n| n.to_str())
-            .and_then(file_model);
+            .and_then(|n| file_model(n).or_else(|| aside_model(n)));
         if model.is_some_and(|m| !keep.contains(&m)) {
             hnsw::remove_if_exists(&path)?;
             removed += 1;
@@ -113,7 +124,7 @@ pub fn gc(conn: &Connection, dir: &Path, keep: &[i64]) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::file_model;
+    use super::{aside_model, file_model};
 
     #[test]
     fn file_names() {
@@ -124,5 +135,16 @@ mod tests {
         assert_eq!(file_model("vectors-3.rrv.corrupt-123"), None);
         assert_eq!(file_model("vectors-x.rrv"), None);
         assert_eq!(file_model("memory.db"), None);
+    }
+
+    #[test]
+    fn aside_names() {
+        assert_eq!(aside_model("vectors-3.rrv.corrupt-123"), Some(3));
+        assert_eq!(aside_model("vectors-3.rrv.corrupt-"), None);
+        assert_eq!(aside_model("vectors-3.rrv.corrupt-12x"), None);
+        assert_eq!(aside_model("vectors-3.rrv"), None);
+        assert_eq!(aside_model("vectors-3.rrv.purge"), None);
+        assert_eq!(aside_model("vectors-x.rrv.corrupt-1"), None);
+        assert_eq!(aside_model("hnsw-3.rri"), None);
     }
 }
