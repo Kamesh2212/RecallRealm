@@ -195,6 +195,15 @@ impl Vectors {
         let file = match VectorFile::open(&path, model_id, dim) {
             Ok(f) => f,
             Err(Error::Corrupt(why)) => {
+                // Keep at most one aside file per model: older ones are stale derived data (vectors
+                // are rebuilt by re-embedding), and each one would be another copy to purge.
+                for entry in std::fs::read_dir(dir)? {
+                    let old = entry?.path();
+                    let name = old.file_name().and_then(|n| n.to_str());
+                    if name.and_then(aside_model) == Some(model_id) {
+                        std::fs::remove_file(&old)?;
+                    }
+                }
                 let aside = path.with_extension(format!("rrv.corrupt-{}", now_ms()));
                 tracing::warn!(%why, aside = %aside.display(), "vector file set aside; rebuilding");
                 std::fs::rename(&path, &aside)?;

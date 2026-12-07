@@ -313,6 +313,30 @@ fn a_file_for_another_model_is_set_aside() {
 }
 
 #[test]
+fn only_one_aside_file_is_kept_per_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rr_core::store::Store::open(dir.path().join("memory.db")).unwrap();
+    let path = vectors::Vectors::path(dir.path(), 1);
+    let older = dir.path().join("vectors-1.rrv.corrupt-1");
+    let other = dir.path().join("vectors-2.rrv.corrupt-1");
+    std::fs::write(&older, b"older").unwrap();
+    std::fs::write(&other, b"other").unwrap();
+    // A file written for another model: damaged from model 1's point of view.
+    drop(VectorFile::open(&path, 99, 8).unwrap());
+
+    let cfg = rr_core::config::VectorStorage::default();
+    drop(vectors::Vectors::open(store.conn(), dir.path(), 1, 8, &cfg).unwrap());
+    let asides: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("vectors-1.rrv.corrupt-"))
+        .collect();
+    assert_eq!(asides.len(), 1, "{asides:?}");
+    assert!(!older.exists(), "older aside file left");
+    assert_eq!(std::fs::read(&other).unwrap(), b"other");
+}
+
+#[test]
 fn a_batch_replayed_after_a_crash_is_harmless() {
     both(|copy| {
         let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
