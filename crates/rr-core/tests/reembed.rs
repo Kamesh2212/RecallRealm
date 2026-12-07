@@ -852,3 +852,140 @@ fn reembed_budget_zero_builds_in_one_run() {
     assert_eq!(b.encoded.get(), 500);
     assert!(building(&eng).is_none());
 }
+
+// ---- numbers: real models ----
+
+fn p95(mut ms: Vec<f64>) -> f64 {
+    ms.sort_by(f64::total_cmp);
+    ms[(ms.len() * 95 / 100).min(ms.len() - 1)]
+}
+
+/// p95 of `vector_search_vec` over `queries`, in ms.
+fn search_p95(eng: &Engine, queries: &[Vec<f32>]) -> f64 {
+    let ms = queries
+        .iter()
+        .map(|q| {
+            let t = std::time::Instant::now();
+            assert!(!eng.vector_search_vec(q, 10).unwrap().is_empty());
+            t.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    p95(ms)
+}
+
+/// bge-small → bge-base on a real corpus: re-embed rate, search p95 during and after the build,
+/// and the swap. `RR_MODELS_SRC=bench/.cache/models RR_CORPUS=bench/data/corpora/corpus-10k
+/// cargo test --release -p rr-core --test reembed real_ -- --ignored --nocapture`
+#[test]
+#[ignore = "embeds a corpus twice with real models: needs RR_MODELS_SRC and RR_CORPUS, takes minutes"]
+fn real_reembed_on_a_corpus() {
+    let (Ok(src), Ok(corpus)) = (std::env::var("RR_MODELS_SRC"), std::env::var("RR_CORPUS")) else {
+        eprintln!("RR_MODELS_SRC and RR_CORPUS are not set; skipping");
+        return;
+    };
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let cfg = |name: &str| {
+        let mut c = Config::default();
+        c.models.dir = Some(models.path().to_string_lossy().into_owned());
+        c.models.download = false;
+        c.models.embedder = Some(name.into());
+        c
+    };
+    for name in ["bge-small", "bge-base"] {
+        let spec = rr_core::models::embedder_spec(name).unwrap();
+        rr_core::models::install_from(spec, Path::new(&src), models.path()).unwrap();
+    }
+    let mut eng = Engine::open(dir.path(), cfg("bge-small")).unwrap();
+    let text = std::fs::read_to_string(Path::new(&corpus).join("sources.jsonl")).unwrap();
+    for line in text.lines() {
+        let d: serde_json::Value = serde_json::from_str(line).unwrap();
+        let str_of = |k: &str| d[k].as_str().unwrap_or_default().to_owned();
+        let mut doc = Document {
+            id: str_of("id"),
+            time: str_of("time"),
+            ..Document::default()
+        };
+        if let Some(turns) = d["turns"].as_array() {
+            for t in turns {
+                doc.parts
+                    .push(t["content"].as_str().unwrap_or_default().to_owned());
+                doc.speakers
+                    .push(t["role"].as_str().unwrap_or_default().to_owned());
+            }
+            doc.text = doc.parts.join(
+                "
+
+",
+            );
+        } else {
+            doc.text = str_of("text");
+        }
+        eng.ingest(&str_of("namespace"), &[doc]).unwrap();
+    }
+    let t = std::time::Instant::now();
+    eng.run_jobs().unwrap();
+    let chunks = eng.vectors().unwrap().file().len();
+    eprintln!(
+        "bge-small: {chunks} chunks in {:.1} s",
+        t.elapsed().as_secs_f64()
+    );
+    let qtext = std::fs::read_to_string(Path::new(&corpus).join("queries.jsonl")).unwrap();
+    let qs: Vec<String> = qtext
+        .lines()
+        .take(200)
+        .map(|l| {
+            let d: serde_json::Value = serde_json::from_str(l).unwrap();
+            d["text"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    let small: Vec<Vec<f32>> = {
+        let (e, _) = eng.embedder().unwrap();
+        qs.iter().map(|q| e.query(q).unwrap()).collect()
+    };
+    let before = search_p95(&eng, &small);
+    drop(eng);
+
+    let mut eng = Engine::open(dir.path(), cfg("bge-base")).unwrap();
+    let budget = eng.config().vectors.reembed_budget;
+    let (mut during, mut rates) = (Vec::new(), Vec::new());
+    let mut last = (0.0, 0);
+    while let Some(p) = building(&eng) {
+        let t = std::time::Instant::now();
+        eng.run_jobs().unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        match building(&eng) {
+            Some(q) => {
+                rates.push((q.done - p.done) as f64 / secs);
+                during.push(search_p95(&eng, &small));
+            }
+            None => last = (secs, p.total - p.done),
+        }
+    }
+    let rate = rates.iter().sum::<f64>() / rates.len() as f64;
+    let base: Vec<Vec<f32>> = {
+        let (e, _) = eng.embedder().unwrap();
+        qs.iter().map(|q| e.query(q).unwrap()).collect()
+    };
+    let after = search_p95(&eng, &base);
+    eprintln!(
+        "re-embed bge-small -> bge-base: {chunks} chunks, budget {budget}, {} runs, {rate:.0} chunks/s",
+        rates.len() + 1
+    );
+    eprintln!(
+        "vector search p95 (k=10): before {before:.2} ms, during {:.2} ms (worst run), after {after:.2} ms",
+        during.iter().copied().fold(0.0, f64::max)
+    );
+    eprintln!(
+        "last run: {:.2} s for {} chunks; swap + gc = {:.0} ms (last run minus its embedding at the mean rate)",
+        last.0,
+        last.1,
+        (last.0 - last.1 as f64 / rate) * 1e3
+    );
+    let conn = eng.store().conn();
+    let t = std::time::Instant::now();
+    vectors::gc(conn, dir.path(), &[model_id(conn, "bge-base")]).unwrap();
+    eprintln!(
+        "gc alone (nothing left to remove): {:.2} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
