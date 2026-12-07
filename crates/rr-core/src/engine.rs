@@ -321,9 +321,10 @@ impl Engine {
     /// if needed). Hooks leave this to a worker pool; batch callers (the SDK, the harness) call
     /// it after ingest.
     ///
-    /// After a model change, each call also re-embeds up to `vectors.reembed_budget` chunks with
-    /// the new model (search keeps using the old one meanwhile), and once the new model has every
-    /// chunk and its index has caught up, makes it the active model and removes the old one.
+    /// After a model change, each call also re-embeds with the new model for about
+    /// `vectors.reembed_budget_ms` (and at most `vectors.reembed_budget` chunks, if set) while
+    /// search keeps using the old one, and once the new model has every chunk and its index has
+    /// caught up, makes it the active model and removes the old one.
     pub fn run_jobs(&mut self) -> Result<jobs::Stats> {
         let stats = self.drain_jobs()?;
         let Some(m) = &self.models else {
@@ -404,7 +405,12 @@ impl Engine {
         let complete = {
             let mut v = b.lock();
             if let Some(enc) = building {
-                v.catch_up_budget(conn, enc, self.config.vectors.reembed_budget)?;
+                let cfg = &self.config.vectors;
+                let deadline = (cfg.reembed_budget_ms > 0).then(|| {
+                    std::time::Instant::now()
+                        + std::time::Duration::from_millis(cfg.reembed_budget_ms)
+                });
+                v.catch_up_budget(conn, enc, cfg.reembed_budget, deadline)?;
             }
             v.index_catch_up(conn)?;
             let embedded = vectors::high_water(conn, b.id)? >= vectors::chunk_high_water(conn)?;

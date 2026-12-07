@@ -284,15 +284,18 @@ impl Vectors {
     /// Embeds every chunk above the high-water mark with `enc`, in batches; returns how many
     /// chunks were embedded. Safe to interrupt at any point.
     pub fn catch_up(&mut self, conn: &Connection, enc: &dyn Encoder) -> Result<usize> {
-        self.catch_up_budget(conn, enc, 0)
+        self.catch_up_budget(conn, enc, 0, None)
     }
 
-    /// Like [`Vectors::catch_up`], embedding at most `budget` chunks (0: no limit).
+    /// Like [`Vectors::catch_up`], embedding at most `budget` chunks (0: no limit) and stopping
+    /// after the batch that ends at or past `deadline`. Batches are whole, so at least one runs
+    /// when there is work, and the mark always sits at a batch boundary.
     pub fn catch_up_budget(
         &mut self,
         conn: &Connection,
         enc: &dyn Encoder,
         budget: usize,
+        deadline: Option<std::time::Instant>,
     ) -> Result<usize> {
         if enc.dim() != self.file.dim() {
             return Err(Error::Corrupt(format!(
@@ -365,6 +368,9 @@ impl Vectors {
             set_high_water(&tx, self.model_id, last)?;
             tx.commit()?;
             done += rows.len();
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Ok(done);
+            }
         }
     }
 

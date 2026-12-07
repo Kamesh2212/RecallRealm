@@ -67,6 +67,8 @@ fn config(models: &Path, embedder: &str) -> Config {
     c.models.dir = Some(models.to_string_lossy().into_owned());
     c.models.download = false;
     c.models.embedder = Some(embedder.into());
+    // Deterministic builds: chunk caps only (the time budget has its own test).
+    c.vectors.reembed_budget_ms = 0;
     c
 }
 
@@ -855,9 +857,14 @@ fn reembed_budget_zero_builds_in_one_run() {
 
 // ---- numbers: real models ----
 
-fn p95(mut ms: Vec<f64>) -> f64 {
-    ms.sort_by(f64::total_cmp);
-    ms[(ms.len() * 95 / 100).min(ms.len() - 1)]
+fn p95(ms: Vec<f64>) -> f64 {
+    p95_at(&ms, 95)
+}
+
+fn p95_at(xs: &[f64], pct: usize) -> f64 {
+    let mut xs = xs.to_vec();
+    xs.sort_by(f64::total_cmp);
+    xs[(xs.len() * pct / 100).min(xs.len() - 1)]
 }
 
 /// p95 of `vector_search_vec` over `queries`, in ms.
@@ -946,13 +953,15 @@ fn real_reembed_on_a_corpus() {
     drop(eng);
 
     let mut eng = Engine::open(dir.path(), cfg("bge-base")).unwrap();
-    let budget = eng.config().vectors.reembed_budget;
+    let budget = eng.config().vectors.reembed_budget_ms;
+    let mut pauses = Vec::new();
     let (mut during, mut rates) = (Vec::new(), Vec::new());
     let mut last = (0.0, 0);
     while let Some(p) = building(&eng) {
         let t = std::time::Instant::now();
         eng.run_jobs().unwrap();
         let secs = t.elapsed().as_secs_f64();
+        pauses.push(secs);
         match building(&eng) {
             Some(q) => {
                 rates.push((q.done - p.done) as f64 / secs);
@@ -968,8 +977,14 @@ fn real_reembed_on_a_corpus() {
     };
     let after = search_p95(&eng, &base);
     eprintln!(
-        "re-embed bge-small -> bge-base: {chunks} chunks, budget {budget}, {} runs, {rate:.0} chunks/s",
+        "re-embed bge-small -> bge-base: {chunks} chunks, budget {budget} ms, {} runs, {rate:.0} chunks/s",
         rates.len() + 1
+    );
+    let worst = pauses.iter().copied().fold(0.0, f64::max);
+    eprintln!(
+        "run_jobs pause: p50 {:.2} s, p95 {:.2} s, max {worst:.2} s",
+        p95_at(&pauses, 50),
+        p95_at(&pauses, 95)
     );
     eprintln!(
         "vector search p95 (k=10): before {before:.2} ms, during {:.2} ms (worst run), after {after:.2} ms",
@@ -1010,4 +1025,74 @@ fn swap_time_at_12k_chunks() {
     let ms = t.elapsed().as_secs_f64() * 1e3;
     assert!(building(&eng).is_none());
     eprintln!("swap + gc at {n} chunks (384 -> 768, one chunk embedded first): {ms:.1} ms");
+}
+
+/// Encodes like [`Fake::b`], sleeping `per_batch` on every call (one call per batch).
+struct Slow {
+    inner: Fake,
+    per_batch: std::time::Duration,
+}
+
+impl Encoder for Slow {
+    fn dim(&self) -> usize {
+        self.inner.dim
+    }
+    fn encode(&self, texts: &[&str]) -> rr_core::Result<Vec<Vec<f32>>> {
+        std::thread::sleep(self.per_batch);
+        self.inner.encode(texts)
+    }
+}
+
+#[test]
+fn the_build_step_is_bounded_by_time() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let total = {
+        // About 47 batches: unbounded, one call would take 2.4 s or more.
+        let eng = changed_store(dir.path(), models.path(), 3000);
+        building(&eng).unwrap().total
+    };
+    let mut c = config(models.path(), "bge-base");
+    c.vectors.reembed_budget_ms = 200;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let per_batch = std::time::Duration::from_millis(50);
+    let slow = Slow {
+        inner: Fake::b(),
+        per_batch,
+    };
+    let a = Fake::a();
+    let mut calls = 0;
+    let mut prev = 0;
+    while building(&eng).is_some() {
+        let t = std::time::Instant::now();
+        eng.run_jobs_with_models(&a, &slow).unwrap();
+        let took = t.elapsed();
+        calls += 1;
+        let done = building(&eng).map_or(total, |q| q.done);
+        let batches = (done - prev).div_ceil(vectors::BATCH);
+        prev = done;
+        // Whole batches until the budget ran out, then stop after the batch that crossed it.
+        let budget = std::time::Duration::from_millis(200);
+        assert!(
+            done == total || took >= budget,
+            "call {calls} stopped early: {took:?}"
+        );
+        assert!(
+            done == total || batches >= 2,
+            "call {calls}: {batches} batches"
+        );
+        assert!(
+            // Generous for slow CI timers; an unbounded call takes several times this.
+            took < budget + 10 * per_batch,
+            "call {calls} overran: {took:?} for {batches} batches"
+        );
+        // The mark always sits on a batch boundary (or at the end).
+        assert!(
+            done == total || done.is_multiple_of(vectors::BATCH),
+            "done {done}"
+        );
+        assert!(calls < 50);
+    }
+    assert!(calls >= 3, "the build took {calls} calls");
+    assert_eq!(eng.vectors().unwrap().file().len(), total);
+    assert_eq!(slow.inner.encoded.get(), total);
 }
