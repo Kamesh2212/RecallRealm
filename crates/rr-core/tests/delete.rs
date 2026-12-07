@@ -96,15 +96,23 @@ fn windows(needles: &[String]) -> BTreeSet<Vec<u8>> {
         .collect()
 }
 
-/// The files of a store that could hold text, and the number of bytes scanned.
+/// Every regular file of a store, whatever its name: any of them could hold text or vectors.
+///
+/// The one exception is `memory.lock`: Windows refuses to read it while the engine holds its
+/// lock. The engine never writes to it, so it holds no data; this asserts it is empty instead.
 fn store_files(dir: &Path) -> Vec<std::path::PathBuf> {
     std::fs::read_dir(dir)
         .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| {
-            let n = p.file_name().unwrap().to_string_lossy().into_owned();
-            n.starts_with("memory.db") || p.extension().is_some_and(|e| e == "rrv")
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_file())
+        .filter(|e| {
+            if e.file_name() != "memory.lock" {
+                return true;
+            }
+            assert_eq!(e.metadata().unwrap().len(), 0, "memory.lock holds data");
+            false
         })
+        .map(|e| e.path())
         .collect()
 }
 
@@ -148,6 +156,17 @@ fn found_in_rrv(dir: &Path, wins: &BTreeSet<Vec<u8>>) -> usize {
         }
     }
     n
+}
+
+/// How many of the 16-byte vector windows occur in any store file (each window counted once).
+fn found_in_any_file(dir: &Path, wins: &BTreeSet<Vec<u8>>) -> usize {
+    let files: Vec<Vec<u8>> = store_files(dir)
+        .iter()
+        .map(|f| std::fs::read(f).unwrap())
+        .collect();
+    wins.iter()
+        .filter(|w| files.iter().any(|b| b.windows(16).any(|x| x == &w[..])))
+        .count()
 }
 
 fn count(conn: &Connection, sql: &str) -> i64 {
@@ -249,6 +268,11 @@ fn deleting_a_source_leaves_no_trace_in_any_file() {
         assert!(eng.delete("personal", "victim").unwrap());
         assert!(!eng.delete("personal", "victim").unwrap());
         assert_eq!(found_in_rrv(dir.path(), &vwins), 0, "vector bytes remain");
+        assert_eq!(
+            found_in_any_file(dir.path(), &vwins),
+            0,
+            "vector bytes remain"
+        );
 
         assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
         let conn = eng.store().conn();
@@ -260,6 +284,54 @@ fn deleting_a_source_leaves_no_trace_in_any_file() {
         }
         assert!(keyword_rowids(&eng, &vwords[0]).is_empty());
         assert!(!keyword_rowids(&eng, &kwords[0]).is_empty());
+        assert_consistent(&eng);
+    });
+}
+
+#[test]
+fn deleting_removes_vectors_from_aside_and_purge_temp_files() {
+    both(|copy| {
+        let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        let (victim, vwords) = convo("victim", "victim", 12);
+        let (keeper, kwords) = convo("keeper", "keeper", 12);
+        eng.ingest("personal", &[victim, keeper]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+
+        // An aside file and a stray purge temp file, both holding the victim's vectors.
+        let rrv = eng.vectors().unwrap().file().path().to_path_buf();
+        let name = rrv.file_name().unwrap().to_string_lossy().into_owned();
+        let aside = dir.path().join(format!("{name}.corrupt-1"));
+        let temp = dir.path().join(format!("{name}.purge"));
+        std::fs::copy(&rrv, &aside).unwrap();
+        std::fs::copy(&rrv, &temp).unwrap();
+
+        let mut needles = vwords.clone();
+        needles.push(key("victim"));
+        let wins = windows(&needles);
+        let vwins = vector_windows(&eng, &victim_chunks(&eng, "victim"));
+        assert!(!vwins.is_empty());
+        assert_eq!(found_in_any_file(dir.path(), &vwins), vwins.len());
+        assert!(!leaks(dir.path(), &wins).is_empty(), "scan finds nothing");
+
+        assert!(eng.delete("personal", "victim").unwrap());
+        assert!(!aside.exists(), "aside file left");
+        assert!(!temp.exists(), "purge temp file left");
+        assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
+        assert_eq!(
+            found_in_any_file(dir.path(), &vwins),
+            0,
+            "vector bytes remain"
+        );
+        assert!(!keyword_rowids(&eng, &kwords[0]).is_empty());
+        let v = eng.vectors().unwrap();
+        assert!(
+            !v.file()
+                .search(&fake_vector(&kwords[0]), 10, None)
+                .unwrap()
+                .is_empty()
+        );
+        drop(v);
         assert_consistent(&eng);
     });
 }
@@ -448,6 +520,13 @@ fn deleting_without_an_embedder_purges_the_vector_files_too() {
         let wins = vector_windows(&eng, &victim_chunks(&eng, "a"));
         let kept = vector_windows(&eng, &victim_chunks(&eng, "b"));
         assert_eq!(found_in_rrv(dir.path(), &wins), wins.len());
+        // A file set aside as corrupt, holding the deleted vectors.
+        let rrv = eng.vectors().unwrap().file().path().to_path_buf();
+        let aside = dir.path().join(format!(
+            "{}.corrupt-1",
+            rrv.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::copy(&rrv, &aside).unwrap();
         drop(eng);
 
         let mut c = Config::default();
@@ -458,6 +537,8 @@ fn deleting_without_an_embedder_purges_the_vector_files_too() {
         assert!(!keyword_rowids(&eng, &bwords[0]).is_empty());
         assert_eq!(leaks(dir.path(), &windows(&words)), Vec::<String>::new());
         assert_eq!(found_in_rrv(dir.path(), &wins), 0);
+        assert!(!aside.exists(), "aside file left");
+        assert_eq!(found_in_any_file(dir.path(), &wins), 0);
         assert_eq!(found_in_rrv(dir.path(), &kept), kept.len());
         let conn = eng.store().conn();
         assert_eq!(
