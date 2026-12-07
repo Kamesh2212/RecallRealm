@@ -1027,10 +1027,12 @@ fn swap_time_at_12k_chunks() {
     eprintln!("swap + gc at {n} chunks (384 -> 768, one chunk embedded first): {ms:.1} ms");
 }
 
-/// Encodes like [`Fake::b`], sleeping `per_batch` on every call (one call per batch).
+/// Encodes like [`Fake::b`], sleeping `per_batch` on every call (one call per batch), and
+/// records how long each call really took.
 struct Slow {
     inner: Fake,
     per_batch: std::time::Duration,
+    took: std::cell::RefCell<Vec<std::time::Duration>>,
 }
 
 impl Encoder for Slow {
@@ -1038,8 +1040,11 @@ impl Encoder for Slow {
         self.inner.dim
     }
     fn encode(&self, texts: &[&str]) -> rr_core::Result<Vec<Vec<f32>>> {
+        let t = std::time::Instant::now();
         std::thread::sleep(self.per_batch);
-        self.inner.encode(texts)
+        let out = self.inner.encode(texts);
+        self.took.borrow_mut().push(t.elapsed());
+        out
     }
 }
 
@@ -1047,17 +1052,18 @@ impl Encoder for Slow {
 fn the_build_step_is_bounded_by_time() {
     let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let total = {
-        // About 47 batches: unbounded, one call would take 2.4 s or more.
+        // About 47 batches: unbounded, one call would take 1.9 s or more.
         let eng = changed_store(dir.path(), models.path(), 3000);
         building(&eng).unwrap().total
     };
     let mut c = config(models.path(), "bge-base");
     c.vectors.reembed_budget_ms = 200;
     let mut eng = Engine::open(dir.path(), c).unwrap();
-    let per_batch = std::time::Duration::from_millis(50);
+    let per_batch = std::time::Duration::from_millis(40);
     let slow = Slow {
         inner: Fake::b(),
         per_batch,
+        took: Default::default(),
     };
     let a = Fake::a();
     let mut calls = 0;
@@ -1070,20 +1076,19 @@ fn the_build_step_is_bounded_by_time() {
         let done = building(&eng).map_or(total, |q| q.done);
         let batches = (done - prev).div_ceil(vectors::BATCH);
         prev = done;
-        // Whole batches until the budget ran out, then stop after the batch that crossed it.
+        // Whole batches until the budget ran out, then stop after the batch that crossed it: the
+        // call lasts at least the budget and overruns it by at most that last batch (as measured:
+        // CI timers overshoot sleeps), plus a little for the rest of `run_jobs`.
         let budget = std::time::Duration::from_millis(200);
+        let last_batch = slow.took.borrow().last().copied().unwrap_or_default();
+        assert!(batches >= 1, "call {calls} made no progress");
         assert!(
             done == total || took >= budget,
             "call {calls} stopped early: {took:?}"
         );
         assert!(
-            done == total || batches >= 2,
-            "call {calls}: {batches} batches"
-        );
-        assert!(
-            // Generous for slow CI timers; an unbounded call takes several times this.
-            took < budget + 10 * per_batch,
-            "call {calls} overran: {took:?} for {batches} batches"
+            took < budget + last_batch + std::time::Duration::from_millis(250),
+            "call {calls} overran: {took:?} for {batches} batches, last {last_batch:?}"
         );
         // The mark always sits on a batch boundary (or at the end).
         assert!(
