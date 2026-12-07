@@ -23,7 +23,7 @@ use crate::store::Store;
 use crate::store::delete;
 use crate::store::ingest::JOB_UNINDEX;
 use crate::store::ingest::{self, Ingested};
-use crate::vectors::{Encoder, Vectors};
+use crate::vectors::{self, Encoder, Vectors};
 use crate::{jobs, keyword};
 
 /// A document to ingest: the harness's `Doc`.
@@ -95,6 +95,7 @@ impl Engine {
                     ),
                 })?;
                 let id = models::register(store.conn(), spec)?;
+                settle_embedder_state(store.conn(), &dir, id)?;
                 let m = &config.models;
                 let opts = EmbedderOptions {
                     models_dir: models::models_dir(m.dir.as_deref()),
@@ -352,6 +353,37 @@ impl jobs::Handler for Unindex {
         }
         out
     }
+}
+
+/// Brings the store's embedder state in line with the configured model `configured` (#22): a
+/// new or pre-#22 store makes it active; a store whose active model differs builds it in the
+/// background; a build of any other model is abandoned. Then removes the vectors of every model
+/// that is neither active nor building.
+fn settle_embedder_state(
+    conn: &Connection,
+    dir: &Path,
+    configured: i64,
+) -> Result<vectors::EmbedderState> {
+    let state = match vectors::embedder_state(conn)? {
+        None => vectors::EmbedderState {
+            active: configured,
+            building: None,
+        },
+        Some(s) if s.active == configured => vectors::EmbedderState {
+            building: None,
+            ..s
+        },
+        Some(s) => vectors::EmbedderState {
+            building: Some(configured),
+            ..s
+        },
+    };
+    vectors::set_embedder_state(conn, state)?;
+    let keep: Vec<i64> = std::iter::once(state.active)
+        .chain(state.building)
+        .collect();
+    vectors::gc(conn, dir, &keep)?;
+    Ok(state)
 }
 
 fn parse_time(t: &str) -> Option<i64> {

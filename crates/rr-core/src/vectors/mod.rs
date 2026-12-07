@@ -19,6 +19,7 @@
 mod file;
 mod hnsw;
 mod index;
+mod state;
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 pub use file::{FREE, VectorFile, purge_file};
 pub use hnsw::{Hnsw, rescore};
 pub use index::{Filter, Hit, Int8Index, VectorIndex, dot};
+pub use state::{EmbedderState, embedder_state, gc, set_embedder_state};
 
 use crate::codec::Dictionary;
 use crate::config::VectorStorage;
