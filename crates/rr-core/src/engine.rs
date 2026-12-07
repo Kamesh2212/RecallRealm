@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::codec::Dictionary;
 use crate::config::Config;
@@ -23,7 +23,7 @@ use crate::store::Store;
 use crate::store::delete;
 use crate::store::ingest::JOB_UNINDEX;
 use crate::store::ingest::{self, Ingested};
-use crate::vectors::{Encoder, Vectors};
+use crate::vectors::{self, Encoder, Vectors};
 use crate::{jobs, keyword};
 
 /// A document to ingest: the harness's `Doc`.
@@ -50,13 +50,60 @@ pub struct Hit {
     pub score: f32,
 }
 
+/// Where a model change stands (#22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbedderStatus {
+    /// The model whose vectors search uses.
+    pub active: i64,
+    /// The model being built in the background, if any.
+    pub building: Option<BuildProgress>,
+}
+
+/// How far the background build of a new model's vectors is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildProgress {
+    /// The model being built.
+    pub model: i64,
+    /// Chunks embedded with it so far.
+    pub done: usize,
+    /// Chunks in the store.
+    pub total: usize,
+}
+
+/// One model's embedder and vectors.
+#[derive(Debug)]
+struct Slot {
+    id: i64,
+    /// `None` when the model can no longer be loaded (it left the catalogue).
+    embedder: Option<Embedder>,
+    vectors: Arc<Mutex<Vectors>>,
+}
+
+impl Slot {
+    fn lock(&self) -> MutexGuard<'_, Vectors> {
+        self.vectors.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// The active model (search uses it) and the model being built after a change, if any.
+#[derive(Debug)]
+struct VectorModels {
+    active: Slot,
+    building: Option<Slot>,
+}
+
+impl VectorModels {
+    fn slots(&self) -> impl Iterator<Item = &Slot> {
+        std::iter::once(&self.active).chain(&self.building)
+    }
+}
+
 /// An open engine over one store.
 #[derive(Debug)]
 pub struct Engine {
     store: Store,
     config: Config,
-    embedder: Option<(Embedder, i64)>,
-    vectors: Option<Arc<Mutex<Vectors>>>,
+    models: Option<VectorModels>,
     keyword_docs: Mutex<keyword::DocTable>,
     dir: PathBuf,
     _lock: File,
@@ -81,7 +128,7 @@ impl Engine {
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
         let store = Store::open(dir.join("memory.db"))?;
-        let embedder = match &config.models.embedder {
+        let models = match &config.models.embedder {
             Some(name) => {
                 let spec = models::embedder_spec(name).ok_or_else(|| Error::Model {
                     model: name.clone(),
@@ -95,6 +142,7 @@ impl Engine {
                     ),
                 })?;
                 let id = models::register(store.conn(), spec)?;
+                let state = settle_embedder_state(store.conn(), &dir, id)?;
                 let m = &config.models;
                 let opts = EmbedderOptions {
                     models_dir: models::models_dir(m.dir.as_deref()),
@@ -103,26 +151,35 @@ impl Engine {
                     idle_unload: (m.idle_unload_secs > 0)
                         .then(|| std::time::Duration::from_secs(m.idle_unload_secs)),
                 };
-                Some((Embedder::new(spec, opts), id))
+                let open = |id, embedder, dim| -> Result<Slot> {
+                    let v = Vectors::open(store.conn(), &dir, id, dim, &config.vectors)?;
+                    Ok(Slot {
+                        id,
+                        embedder,
+                        vectors: Arc::new(Mutex::new(v)),
+                    })
+                };
+                let configured = open(id, Some(Embedder::new(spec, opts.clone())), spec.dim)?;
+                Some(if state.active == id {
+                    VectorModels {
+                        active: configured,
+                        building: None,
+                    }
+                } else {
+                    let (embedder, dim) = stored_embedder(store.conn(), state.active, &opts)?;
+                    VectorModels {
+                        active: open(state.active, embedder, dim)?,
+                        building: Some(configured),
+                    }
+                })
             }
-            None => None,
-        };
-        let vectors = match &embedder {
-            Some((e, id)) => Some(Arc::new(Mutex::new(Vectors::open(
-                store.conn(),
-                &dir,
-                *id,
-                e.dim(),
-                &config.vectors,
-            )?))),
             None => None,
         };
         tracing::info!(store = %dir.display(), "engine opened");
         let engine = Self {
             store,
             config,
-            embedder,
-            vectors,
+            models,
             keyword_docs: Mutex::new(keyword::DocTable::new()),
             dir,
             _lock: lock,
@@ -140,16 +197,89 @@ impl Engine {
     }
 
     /// The configured embedder and its id in the store's model registry, if any. The model
-    /// loads on first use and unloads after `models.idle_unload_secs` unused.
+    /// loads on first use and unloads after `models.idle_unload_secs` unused. During a model
+    /// change this is the model being built, not the one search uses.
     pub fn embedder(&self) -> Option<(&Embedder, i64)> {
-        self.embedder.as_ref().map(|(e, id)| (e, *id))
+        let m = self.models.as_ref()?;
+        let s = m.building.as_ref().unwrap_or(&m.active);
+        s.embedder.as_ref().map(|e| (e, s.id))
     }
 
-    /// The configured embedder's vectors, if any.
+    /// The active model's vectors (the ones search uses), if an embedder is configured.
     pub fn vectors(&self) -> Option<MutexGuard<'_, Vectors>> {
-        self.vectors
-            .as_ref()
-            .map(|v| v.lock().unwrap_or_else(|p| p.into_inner()))
+        self.models.as_ref().map(|m| m.active.lock())
+    }
+
+    /// The vectors of the model being built after a model change, if any.
+    pub fn building_vectors(&self) -> Option<MutexGuard<'_, Vectors>> {
+        self.models.as_ref()?.building.as_ref().map(Slot::lock)
+    }
+
+    /// The active model and the progress of a background build, if an embedder is configured.
+    pub fn embedder_status(&self) -> Result<Option<EmbedderStatus>> {
+        let Some(m) = &self.models else {
+            return Ok(None);
+        };
+        let building = match &m.building {
+            Some(b) => {
+                let conn = self.store.conn();
+                let mark = vectors::high_water(conn, b.id)?;
+                let (done, total): (i64, i64) = conn.query_row(
+                    "SELECT count(*) FILTER (WHERE rowid <= ?1), count(*) FROM chunk",
+                    [mark],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Some(BuildProgress {
+                    model: b.id,
+                    done: done as usize,
+                    total: total as usize,
+                })
+            }
+            None => None,
+        };
+        Ok(Some(EmbedderStatus {
+            active: m.active.id,
+            building,
+        }))
+    }
+
+    /// The `k` chunks nearest to `query` by the active model's vectors, best first. Empty when no
+    /// embedder is configured. While a new model is built, the old (active) model answers; if it
+    /// can no longer be loaded, this fails with [`Error::Model`] until the new model takes over.
+    pub fn vector_search(&self, query: &str, k: usize) -> Result<Vec<vectors::Hit>> {
+        let Some(m) = &self.models else {
+            return Ok(Vec::new());
+        };
+        let Some(embedder) = &m.active.embedder else {
+            return Err(self.unloadable_active(m));
+        };
+        self.vector_search_vec(&embedder.query(query)?, k)
+    }
+
+    /// Like [`Engine::vector_search`] with a query vector already encoded by the active model.
+    pub fn vector_search_vec(&self, query: &[f32], k: usize) -> Result<Vec<vectors::Hit>> {
+        match &self.models {
+            Some(m) => m.active.lock().search(query, k, None),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn unloadable_active(&self, m: &VectorModels) -> Error {
+        let name: String = self
+            .store
+            .conn()
+            .query_row(
+                "SELECT name || ' ' || version FROM model WHERE id = ?1",
+                [m.active.id],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| format!("model {}", m.active.id));
+        Error::Model {
+            model: name,
+            detail: "the active model cannot be loaded (not in the catalogue); re-embedding in \
+                     progress, vector search is unavailable until the configured model takes over"
+                .into(),
+        }
     }
 
     /// The store directory.
@@ -190,33 +320,56 @@ impl Engine {
     /// left, then embeds every chunk not embedded yet with the configured embedder (loading it
     /// if needed). Hooks leave this to a worker pool; batch callers (the SDK, the harness) call
     /// it after ingest.
+    ///
+    /// After a model change, each call also re-embeds with the new model for about
+    /// `vectors.reembed_budget_ms` (and at most `vectors.reembed_budget` chunks, if set) while
+    /// search keeps using the old one, and once the new model has every chunk and its index has
+    /// caught up, makes it the active model and removes the old one.
     pub fn run_jobs(&mut self) -> Result<jobs::Stats> {
         let stats = self.drain_jobs()?;
-        if let Some((embedder, _)) = &self.embedder {
-            let embedder = embedder.clone();
-            self.embed_pending(&embedder)?;
-        }
+        let Some(m) = &self.models else {
+            return Ok(stats);
+        };
+        let active = m.active.embedder.clone();
+        let building = m.building.as_ref().and_then(|s| s.embedder.clone());
+        self.embed(
+            active.as_ref().map(|e| e as &dyn Encoder),
+            building.as_ref().map(|e| e as &dyn Encoder),
+        )?;
         Ok(stats)
     }
 
     /// Like [`Engine::run_jobs`], embedding with `encoder` instead of the configured embedder
     /// (it must have the configured model's dimension). For tests and for callers that bring
     /// their own encoder.
+    /// During a model change only the active model is embedded with it; nothing is rebuilt.
     pub fn run_jobs_with(&mut self, encoder: &dyn Encoder) -> Result<jobs::Stats> {
         let stats = self.drain_jobs()?;
-        self.embed_pending(encoder)?;
+        self.embed(Some(encoder), None)?;
+        Ok(stats)
+    }
+
+    /// Like [`Engine::run_jobs`] with `active` standing in for the active model's embedder and
+    /// `building` for the new model's during a model change. For tests.
+    pub fn run_jobs_with_models(
+        &mut self,
+        active: &dyn Encoder,
+        building: &dyn Encoder,
+    ) -> Result<jobs::Stats> {
+        let stats = self.drain_jobs()?;
+        self.embed(Some(active), Some(building))?;
         Ok(stats)
     }
 
     fn drain_jobs(&mut self) -> Result<jobs::Stats> {
         let mut handlers = keyword::handlers();
-        if let Some(v) = &self.vectors {
+        if let Some(m) = &self.models {
             let keyword = handlers[JOB_UNINDEX].clone();
             handlers.insert(
                 JOB_UNINDEX.to_owned(),
                 Arc::new(Unindex {
                     keyword,
-                    vectors: v.clone(),
+                    vectors: m.slots().map(|s| s.vectors.clone()).collect(),
                 }),
             );
         }
@@ -229,15 +382,79 @@ impl Engine {
         )
     }
 
-    /// Embeds the chunks above the vectors' high-water mark; returns how many.
-    fn embed_pending(&mut self, encoder: &dyn Encoder) -> Result<usize> {
-        let Some(v) = &self.vectors else {
-            return Ok(0);
+    /// Embeds the chunks above the active model's mark with `active` (all of them: only new
+    /// chunks), then up to the budget of the building model's with `building`, catches both HNSW
+    /// indexes up, and swaps the models when the new one is complete.
+    fn embed(
+        &mut self,
+        active: Option<&dyn Encoder>,
+        building: Option<&dyn Encoder>,
+    ) -> Result<()> {
+        let Some(m) = &self.models else {
+            return Ok(());
         };
-        let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
-        let n = v.catch_up(self.store.conn(), encoder)?;
-        v.index_catch_up(self.store.conn())?;
-        Ok(n)
+        let conn = self.store.conn();
+        if let Some(enc) = active {
+            let mut v = m.active.lock();
+            v.catch_up(conn, enc)?;
+            v.index_catch_up(conn)?;
+        }
+        let Some(b) = &m.building else {
+            return Ok(());
+        };
+        let complete = {
+            let mut v = b.lock();
+            if let Some(enc) = building {
+                let cfg = &self.config.vectors;
+                let deadline = (cfg.reembed_budget_ms > 0).then(|| {
+                    std::time::Instant::now()
+                        + std::time::Duration::from_millis(cfg.reembed_budget_ms)
+                });
+                v.catch_up_budget(conn, enc, cfg.reembed_budget, deadline)?;
+            }
+            v.index_catch_up(conn)?;
+            let embedded = vectors::high_water(conn, b.id)? >= vectors::chunk_high_water(conn)?;
+            let indexed = v.file().len() < self.config.vectors.hnsw_min
+                || v.index_stats().high_water >= v.file().high_water();
+            embedded && indexed
+        };
+        if complete {
+            self.swap()?;
+        }
+        Ok(())
+    }
+
+    /// Makes the building model the active one: commits the state, drops the old model's handles,
+    /// then removes its files and rows. A crash after the commit leaves files that the next open's
+    /// garbage collection removes.
+    fn swap(&mut self) -> Result<()> {
+        let conn = self.store.conn();
+        let Some(m) = &mut self.models else {
+            return Ok(());
+        };
+        let Some(new) = m.building.as_ref().map(|s| s.id) else {
+            return Ok(());
+        };
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        vectors::set_embedder_state(
+            &tx,
+            vectors::EmbedderState {
+                active: new,
+                building: None,
+            },
+        )?;
+        tx.commit()?;
+        let old = std::mem::replace(&mut m.active, m.building.take().expect("checked above"));
+        let old_id = old.id;
+        // The old model's files must be closed before they can be removed (Windows).
+        drop(old);
+        vectors::gc(conn, &self.dir, &[new])?;
+        tracing::info!(
+            from = old_id,
+            to = new,
+            "re-embedding complete; model swapped"
+        );
+        Ok(())
     }
 
     /// The best `k` chunks of `namespace` for `query` by BM25 alone, as (chunk rowid, score),
@@ -298,15 +515,14 @@ impl Engine {
         let conn = self.store.conn();
         let pending = delete::pending(conn)?;
         if !pending.is_empty() {
-            let own = match &self.vectors {
-                Some(v) => {
-                    let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
-                    v.purge(conn, &pending)?;
-                    Some(v.file().path().to_path_buf())
-                }
-                None => None,
-            };
-            delete::purge_vectors(conn, &self.dir, own.as_deref(), &pending)?;
+            let mut own = Vec::new();
+            for s in self.models.iter().flat_map(VectorModels::slots) {
+                let mut v = s.lock();
+                v.purge(conn, &pending)?;
+                own.push(v.file().path().to_path_buf());
+            }
+            let own: Vec<&Path> = own.iter().map(PathBuf::as_path).collect();
+            delete::purge_vectors(conn, &self.dir, &own, &pending)?;
             delete::clear_pending(conn, &pending)?;
         }
         delete::scrub(conn)
@@ -319,9 +535,8 @@ impl Engine {
 impl Drop for Engine {
     /// Saves the HNSW index if enough changed since its last save (see `Vectors::close_index`).
     fn drop(&mut self) {
-        if let Some(v) = &self.vectors {
-            let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(e) = v.close_index(self.store.conn()) {
+        for s in self.models.iter().flat_map(VectorModels::slots) {
+            if let Err(e) = s.lock().close_index(self.store.conn()) {
                 tracing::warn!(error = %e, "could not save the hnsw index");
             }
         }
@@ -331,7 +546,7 @@ impl Drop for Engine {
 /// The `unindex` job: drops a removed chunk from the keyword index, then from the vectors.
 struct Unindex {
     keyword: Arc<dyn jobs::Handler>,
-    vectors: Arc<Mutex<Vectors>>,
+    vectors: Vec<Arc<Mutex<Vectors>>>,
 }
 
 impl jobs::Handler for Unindex {
@@ -343,15 +558,75 @@ impl jobs::Handler for Unindex {
             .filter(|(_, o)| o.is_ok())
             .map(|(j, _)| j.target_id)
             .collect();
-        let mut v = self.vectors.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(e) = v.remove(conn, &ok) {
-            let e = e.to_string();
-            for o in out.iter_mut().filter(|o| o.is_ok()) {
-                *o = Err(e.clone());
+        for v in &self.vectors {
+            let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(e) = v.remove(conn, &ok) {
+                let e = e.to_string();
+                for o in out.iter_mut().filter(|o| o.is_ok()) {
+                    *o = Err(e.clone());
+                }
             }
         }
         out
     }
+}
+
+/// Brings the store's embedder state in line with the configured model `configured` (#22): a
+/// new or pre-#22 store makes it active; a store whose active model differs builds it in the
+/// background; a build of any other model is abandoned. Then removes the vectors of every model
+/// that is neither active nor building.
+fn settle_embedder_state(
+    conn: &Connection,
+    dir: &Path,
+    configured: i64,
+) -> Result<vectors::EmbedderState> {
+    let state = match vectors::embedder_state(conn)? {
+        None => vectors::EmbedderState {
+            active: configured,
+            building: None,
+        },
+        Some(s) if s.active == configured => vectors::EmbedderState {
+            building: None,
+            ..s
+        },
+        Some(s) => vectors::EmbedderState {
+            building: Some(configured),
+            ..s
+        },
+    };
+    vectors::set_embedder_state(conn, state)?;
+    let keep: Vec<i64> = std::iter::once(state.active)
+        .chain(state.building)
+        .collect();
+    vectors::gc(conn, dir, &keep)?;
+    Ok(state)
+}
+
+/// The embedder of a model recorded in the store (the active model during a change) and its
+/// dimension. The embedder is `None` when the model is no longer in the catalogue at the
+/// recorded revision: its vectors stay searchable by vector, but queries cannot be encoded.
+fn stored_embedder(
+    conn: &Connection,
+    id: i64,
+    opts: &EmbedderOptions,
+) -> Result<(Option<Embedder>, usize)> {
+    let (name, version, dim): (String, String, Option<i64>) = conn.query_row(
+        "SELECT name, version, dim FROM model WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let spec = models::embedder_spec(&name).filter(|s| s.revision == version);
+    if spec.is_none() {
+        tracing::warn!(model = %name, %version, "active model is not in the catalogue; vector search is unavailable until re-embedding completes");
+    }
+    let dim = dim
+        .map(|d| d as usize)
+        .or(spec.map(|s| s.dim))
+        .ok_or_else(|| Error::Model {
+            model: name.clone(),
+            detail: "the model registry does not record its dimension".into(),
+        })?;
+    Ok((spec.map(|s| Embedder::new(s, opts.clone())), dim))
 }
 
 fn parse_time(t: &str) -> Option<i64> {

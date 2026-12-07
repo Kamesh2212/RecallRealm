@@ -19,6 +19,7 @@
 mod file;
 mod hnsw;
 mod index;
+mod state;
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 pub use file::{FREE, VectorFile, purge_file};
 pub use hnsw::{Hnsw, rescore};
 pub use index::{Filter, Hit, Int8Index, VectorIndex, dot};
+pub use state::{EmbedderState, embedder_state, gc, set_embedder_state};
 
 use crate::codec::Dictionary;
 use crate::config::VectorStorage;
@@ -43,6 +45,9 @@ const FILTER_EXPANSION: usize = 8192;
 
 /// Chunks embedded per batch (one inference batch set, one file write, one transaction).
 pub const BATCH: usize = 64;
+
+/// The first batch embedded under a deadline, before the model's speed is known.
+pub const PROBE: usize = 8;
 
 /// Turns chunk texts into unit vectors. Implemented by the ONNX [`Embedder`]; tests use fakes.
 pub trait Encoder {
@@ -65,6 +70,16 @@ impl Encoder for Embedder {
 pub fn chunker_tag(chunker: &str) -> u64 {
     let h = blake3::hash(chunker.as_bytes());
     u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+/// The highest chunk rowid in the store (0 when there are no chunks): a model whose vectors'
+/// mark reached it has embedded every chunk.
+pub fn chunk_high_water(conn: &Connection) -> Result<i64> {
+    Ok(
+        conn.query_row("SELECT coalesce(max(rowid), 0) FROM chunk", [], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 /// The `index_state` name of a model's vectors.
@@ -133,6 +148,8 @@ pub struct Vectors {
     cfg: VectorStorage,
     /// Rows the HNSW index has absorbed by catch-up since this was opened.
     index_added: usize,
+    /// Seconds per chunk of the last batch embedded under a deadline: sizes the next one.
+    chunk_secs: Option<f64>,
 }
 
 /// How a search was answered.
@@ -194,6 +211,7 @@ impl Vectors {
             hnsw: Hnsw::open(conn, dir, model_id, dim)?,
             cfg: cfg.clone(),
             index_added: 0,
+            chunk_secs: None,
         };
         if sqlite_copy {
             ensure_table(conn)?;
@@ -272,6 +290,22 @@ impl Vectors {
     /// Embeds every chunk above the high-water mark with `enc`, in batches; returns how many
     /// chunks were embedded. Safe to interrupt at any point.
     pub fn catch_up(&mut self, conn: &Connection, enc: &dyn Encoder) -> Result<usize> {
+        self.catch_up_budget(conn, enc, 0, None)
+    }
+
+    /// Like [`Vectors::catch_up`], embedding at most `budget` chunks (0: no limit) and stopping
+    /// after the batch that ends at or past `deadline`. Under a deadline, batches are sized from
+    /// the measured time per chunk to fit the time left (a probe of [`PROBE`] chunks first, then
+    /// 1 to [`BATCH`]), so a slow model overruns the deadline by at most about one chunk's time
+    /// rather than a whole batch's. Each batch moves the mark as usual; at least one batch runs
+    /// when there is work.
+    pub fn catch_up_budget(
+        &mut self,
+        conn: &Connection,
+        enc: &dyn Encoder,
+        budget: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<usize> {
         if enc.dim() != self.file.dim() {
             return Err(Error::Corrupt(format!(
                 "encoder has {} dimensions, the vectors of model {} have {}",
@@ -282,13 +316,30 @@ impl Vectors {
         }
         let mut done = 0;
         loop {
+            let fit = match (deadline, self.chunk_secs) {
+                (None, _) => BATCH,
+                (Some(_), None) => PROBE,
+                (Some(d), Some(per)) => {
+                    let left = d
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_secs_f64();
+                    ((left / per.max(1e-6)) as usize).clamp(1, BATCH)
+                }
+            };
+            let limit = match budget {
+                0 => fit,
+                b => fit.min(b - done),
+            };
+            if limit == 0 {
+                return Ok(done);
+            }
             let hw = high_water(conn, self.model_id)?;
             let rows: Vec<(i64, i64, i64, i64, String)> = conn
                 .prepare_cached(
                     "SELECT rowid, source_id, start, \"end\", chunker FROM chunk
                      WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
                 )?
-                .query_map(params![hw, BATCH as i64], |r| {
+                .query_map(params![hw, limit as i64], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
@@ -308,7 +359,11 @@ impl Vectors {
                 })
                 .collect::<Result<_>>()?;
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let started = std::time::Instant::now();
             let vecs = enc.encode(&refs)?;
+            if deadline.is_some() {
+                self.chunk_secs = Some(started.elapsed().as_secs_f64() / rows.len() as f64);
+            }
             if vecs.len() != rows.len() {
                 return Err(Error::Corrupt(format!(
                     "encoder returned {} vectors for {} texts",
@@ -336,6 +391,9 @@ impl Vectors {
             set_high_water(&tx, self.model_id, last)?;
             tx.commit()?;
             done += rows.len();
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Ok(done);
+            }
         }
     }
 
