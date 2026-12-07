@@ -1,4 +1,4 @@
-# rrbench — RecallRealm benchmark harness
+﻿# rrbench â€” RecallRealm benchmark harness
 
 Runs every memory system on the **same data, machine and metrics**, and compares them with
 significance tests. Step 0 of the roadmap (see `docs/benchmarks/scorecard.md`).
@@ -7,15 +7,16 @@ significance tests. Step 0 of the roadmap (see `docs/benchmarks/scorecard.md`).
 
 ```
 rrbench/
-  datasets.py        LongMemEval-S/M and LoCoMo → one Instance/Doc/Query shape
+  datasets.py        LongMemEval-S/M and LoCoMo â†’ one Instance/Doc/Query shape
   splits.py          fixed dev/test split (splits.json, committed)
   metrics.py         recall_any / recall_frac / recall_all / NDCG / MRR, bootstrap, McNemar
-  run.py             run one system on one benchmark → per-query JSONL + summary JSON
+  run.py             run one system on one benchmark â†’ per-query JSONL + summary JSON
   compare.py         paired comparison of runs (baseline first)
   corpus.py          seeded scale corpora (10k / 100k / 1M chunks) for latency, disk, RAM
   systems/
-    base.py          MemorySystem interface: open → ingest → search → close
+    base.py          MemorySystem interface: open â†’ ingest â†’ search â†’ close
     recipe.py        plain-RAG baselines and RecallRealm retrieval prototypes
+    recallrealm_sys.py  the RecallRealm engine, through its Python binding
     embed.py         local ONNX embeddings/rerankers (fastembed) + embedding cache
     mempalace_sys.py MemPalace 3.12.0, real code, throwaway palace
 data/                datasets (not in git)
@@ -28,6 +29,14 @@ results/             run outputs (not in git)
 | Env | Create | Systems |
 |---|---|---|
 | `.venv` | `uv sync --extra mempalace` | recipes, `mempalace`, `mempalace-raw` |
+| `.venv` + binding | `$env:VIRTUAL_ENV=".venv"; uvx --from "maturin>=1.9,<2" maturin develop --uv --release -m ../crates/rr-py/Cargo.toml` | `recallrealm:<opts>` |
+
+`recallrealm:` runs the engine itself through its Python binding (`recallrealm`), built from
+`crates/rr-py` into the bench venv by the command above (PowerShell; in bash, `VIRTUAL_ENV=.venv uvx ...`).
+`uv run --with maturin maturin develop` installs into a throwaway environment instead. Rebuild after
+engine changes. Options:
+`embed` (`none` for BM25 only), `w_bm25`, `w_vector`, `chunk`, `pool`, `rrf_k`, `agg` (`max|top2`);
+see `rrbench/systems/recallrealm_sys.py`. The binding is imported only when such a run starts.
 
 No LLM is used anywhere in the harness: RecallRealm is LLM-free, and so is the system it competes
 with (MemPalace). LLM-based memory systems (Mem0, Zep/Graphiti, Letta) are out of scope; their
@@ -54,7 +63,7 @@ the manifest records input digests and output sha256. One chunk is a nominal 800
 | 100k | 7,488 | 15% | 0% | 21 s |
 | 1M | 72,616 | 4% | 29% | 28 s |
 
-Namespaces ns-0 … ns-7 halve in size (50% of chunks down to 0.4%), plus ns-tiny with 40 chunks.
+Namespaces ns-0 â€¦ ns-7 halve in size (50% of chunks down to 0.4%), plus ns-tiny with 40 chunks.
 `queries.jsonl` holds 1,000 known-item queries (a sentence from one source with one word
 dropped), spread evenly over namespaces, for recall@100 of approximate vs exact search. Public
 text runs out at about 680k chunks, so 29% of the 1M corpus is recombined sessions (turns
