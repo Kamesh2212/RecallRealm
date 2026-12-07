@@ -70,8 +70,8 @@ New benchmark families that MemPalace does not publish (multi-hop, current-vs-pa
    memory.db (SQLite, WAL)    vectors-<model>.rrv (the vector  models/ (ONNX, GGUF via
    sources, spans, entities,  copy of record, append-only);  local runtime; loaded
    edges, events, facts,      hnsw-<model>.rri (HNSW index,   on first use, unloaded
-   context, jobs, FTS5        derived, rebuildable by        when idle)
-                              re-embedding text)
+   context, jobs, FTS5        derived from the .rrv log,     when idle)
+                              rebuildable from it)
 ```
 
 - **One engine owns a store.** An exclusive lock file decides whether the engine runs embedded (inside the SDK, harness or CLI) or as the daemon. All writes go through whichever holds the lock. This removes the lock and index-divergence problems seen in MemPalace (ADR-0008).
