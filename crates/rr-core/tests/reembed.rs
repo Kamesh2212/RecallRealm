@@ -976,10 +976,8 @@ fn real_reembed_on_a_corpus() {
         during.iter().copied().fold(0.0, f64::max)
     );
     eprintln!(
-        "last run: {:.2} s for {} chunks; swap + gc = {:.0} ms (last run minus its embedding at the mean rate)",
-        last.0,
-        last.1,
-        (last.0 - last.1 as f64 / rate) * 1e3
+        "last run (embeds the rest, then swaps): {:.1} s for {} chunks",
+        last.0, last.1
     );
     let conn = eng.store().conn();
     let t = std::time::Instant::now();
@@ -988,4 +986,28 @@ fn real_reembed_on_a_corpus() {
         "gc alone (nothing left to remove): {:.2} ms",
         t.elapsed().as_secs_f64() * 1e3
     );
+}
+
+/// The swap and garbage collection alone at about corpus-10k's size: the last run embeds one
+/// chunk with a fake encoder, then swaps. `cargo test --release -p rr-core --test reembed
+/// swap_time -- --ignored --nocapture`
+#[test]
+#[ignore = "timing; run with --release"]
+fn swap_time_at_12k_chunks() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let n = 12_000;
+    drop(changed_store_with(dir.path(), models.path(), n, &|c| {
+        c.vectors.sqlite_copy = false;
+    }));
+    let mut c = config(models.path(), "bge-base");
+    c.vectors.reembed_budget = n - 1;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let (a, b) = (Fake::a(), Fake::b());
+    eng.run_jobs_with_models(&a, &b).unwrap();
+    assert_eq!(building(&eng).unwrap().done, n - 1);
+    let t = std::time::Instant::now();
+    eng.run_jobs_with_models(&a, &b).unwrap();
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    assert!(building(&eng).is_none());
+    eprintln!("swap + gc at {n} chunks (384 -> 768, one chunk embedded first): {ms:.1} ms");
 }
