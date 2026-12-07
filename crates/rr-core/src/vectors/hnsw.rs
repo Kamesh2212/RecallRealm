@@ -260,6 +260,7 @@ impl Hnsw {
         &self,
         query: &[f32],
         n: usize,
+        expansion: usize,
         accept: impl Fn(i64) -> bool,
     ) -> Result<Vec<i64>> {
         check_query(query, self.dim)?;
@@ -267,7 +268,7 @@ impl Hnsw {
             return Ok(Vec::new());
         }
         self.index
-            .change_expansion_search(n.max(MIN_EXPANSION_SEARCH));
+            .change_expansion_search(expansion.max(MIN_EXPANSION_SEARCH));
         let m = self
             .index
             .filtered_search(query, n, |k| accept(k as i64))

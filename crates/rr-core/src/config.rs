@@ -49,7 +49,7 @@ impl Default for VectorStorage {
             sqlite_copy: false,
             hnsw_min: 20_000,
             exact_share: 0.05,
-            hnsw_oversample: 16,
+            hnsw_oversample: 8,
             hnsw_save_every: 10_000,
         }
     }

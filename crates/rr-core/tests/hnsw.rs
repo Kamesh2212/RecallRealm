@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use rr_core::store::Store;
-use rr_core::vectors::{Encoder, Hit, Hnsw, Route, VectorFile, VectorIndex, Vectors, rescore};
+use rr_core::vectors::{
+    Encoder, Filter, Hit, Hnsw, Route, VectorFile, VectorIndex, Vectors, rescore,
+};
 use rr_core::{Config, Document, Engine};
 
 const DIM: usize = 384;
@@ -36,10 +38,26 @@ fn normalise(v: &mut [f32]) {
 
 /// `n` unit vectors in `clusters` clusters (rowids 1..=n), like embeddings of topical text.
 fn clustered(n: usize, clusters: usize, dim: usize, seed: u64) -> Vec<Vec<f32>> {
-    let mut rng = Rng::new(seed);
+    clustered_from(seed, seed, n, clusters, dim)
+}
+
+/// `n` query vectors around the same cluster centres as `clustered(.., seed)`, with fresh noise.
+fn queries_for(n: usize, clusters: usize, dim: usize, seed: u64) -> Vec<Vec<f32>> {
+    clustered_from(seed, seed + 1_000_003, n, clusters, dim)
+}
+
+fn clustered_from(
+    centre_seed: u64,
+    noise_seed: u64,
+    n: usize,
+    clusters: usize,
+    dim: usize,
+) -> Vec<Vec<f32>> {
+    let mut rng = Rng::new(centre_seed);
     let centres: Vec<Vec<f32>> = (0..clusters)
         .map(|_| (0..dim).map(|_| rng.gauss()).collect())
         .collect();
+    let mut rng = Rng::new(noise_seed);
     (0..n)
         .map(|i| {
             let c = &centres[i % clusters];
@@ -86,7 +104,7 @@ fn recall(exact: &[Hit], got: &[Hit]) -> f64 {
 /// The routed-path candidate step: HNSW candidates, rescored with the f16 file.
 fn routed(h: &Hnsw, file: &VectorFile, q: &[f32], k: usize) -> Vec<Hit> {
     let c = h
-        .candidates(q, OVERSAMPLE * k, |r| file.contains(r))
+        .candidates(q, OVERSAMPLE * k, OVERSAMPLE * k, |r| file.contains(r))
         .unwrap();
     rescore(file, q, &c, k)
 }
@@ -98,7 +116,7 @@ fn recall_at_100_matches_exact() {
     let file = fill(&dir.path().join("v.rrv"), &vecs);
     let h = build(&file);
     assert_eq!(VectorIndex::len(&h), 20_000);
-    let queries = clustered(200, 200, DIM, 2);
+    let queries = queries_for(200, 200, DIM, 1);
     let mut total = 0.0;
     for q in &queries {
         let exact = file.search(q, 100, None).unwrap();
@@ -133,11 +151,15 @@ fn add_is_idempotent_and_remove_works() {
     h.add(&items, None).unwrap();
     assert_eq!(h.len(), 500);
     assert_eq!(again.len(), 500);
-    let top = h.candidates(&vecs[8], 3, |_| true).unwrap();
+    let top = h.candidates(&vecs[8], 3, 3, |_| true).unwrap();
     assert!(top.contains(&7) && top.contains(&9));
     assert_eq!(h.remove(&[7, 7, 9999]).unwrap(), 1);
     assert!(!h.contains(7) && h.len() == 499);
-    assert!(!h.candidates(&vecs[6], 10, |_| true).unwrap().contains(&7));
+    assert!(
+        !h.candidates(&vecs[6], 10, 10, |_| true)
+            .unwrap()
+            .contains(&7)
+    );
 }
 
 #[test]
@@ -147,15 +169,23 @@ fn failure_paths() {
     let file = fill(&dir.path().join("v.rrv"), &vecs);
     let empty = Hnsw::new(32).unwrap();
     assert!(empty.search(&vecs[0], 5, None).unwrap().is_empty());
-    assert!(empty.candidates(&vecs[0], 5, |_| true).unwrap().is_empty());
+    assert!(
+        empty
+            .candidates(&vecs[0], 5, 5, |_| true)
+            .unwrap()
+            .is_empty()
+    );
     let h = build(&file);
     // k larger than the index returns everything.
-    assert_eq!(h.candidates(&vecs[0], 500, |_| true).unwrap().len(), 50);
+    assert_eq!(
+        h.candidates(&vecs[0], 500, 500, |_| true).unwrap().len(),
+        50
+    );
     // A filter that matches nothing.
-    assert!(h.candidates(&vecs[0], 5, |_| false).unwrap().is_empty());
+    assert!(h.candidates(&vecs[0], 5, 5, |_| false).unwrap().is_empty());
     // A query of the wrong dimension is an error, as in exact search.
     assert!(h.search(&vecs[0][..8], 5, None).is_err());
-    assert!(h.candidates(&vecs[0][..8], 5, |_| true).is_err());
+    assert!(h.candidates(&vecs[0][..8], 5, 5, |_| true).is_err());
     assert!(file.search(&vecs[0][..8], 5, None).is_err());
     // rescore drops rowids the file does not hold.
     assert!(rescore(&file, &vecs[0], &[9999], 5).is_empty());
@@ -189,8 +219,8 @@ fn save_and_open_round_trip_with_the_lower_mark() {
     assert_eq!((back.len(), back.high_water()), (300, 300));
     let q = &vecs[10];
     assert_eq!(
-        back.candidates(q, 5, |_| true).unwrap(),
-        h.candidates(q, 5, |_| true).unwrap()
+        back.candidates(q, 5, 5, |_| true).unwrap(),
+        h.candidates(q, 5, 5, |_| true).unwrap()
     );
 
     // SQLite behind the file: the lower mark wins, and the rows stay (replaying them is harmless).
@@ -410,7 +440,7 @@ fn filtered_recall_1_percent_uses_exact() {
     v.index_catch_up(store.conn()).unwrap();
     assert_eq!(v.index_stats().len, 20_000);
     let keep = |r: i64| r % 100 == 0;
-    let queries = clustered(50, 200, DIM, 12);
+    let queries = queries_for(50, 200, DIM, 11);
     for q in &queries {
         let (hits, route) = v.search_routed(q, 100, Some((&keep, 200))).unwrap();
         assert_eq!(route, Route::Exact);
@@ -428,7 +458,7 @@ fn filtered_recall_10_percent() {
     let mut v = Vectors::open(store.conn(), dir.path(), 1, DIM, &routed_config(1000)).unwrap();
     v.index_catch_up(store.conn()).unwrap();
     let keep = |r: i64| r % 10 == 0;
-    let queries = clustered(200, 200, DIM, 14);
+    let queries = queries_for(200, 200, DIM, 13);
     let mut total = 0.0;
     for q in &queries {
         let (hits, route) = v.search_routed(q, 100, Some((&keep, 2000))).unwrap();
@@ -727,4 +757,285 @@ fn corrupt_truncated_or_wrong_model_file_is_rebuilt() {
         let back = Hnsw::load(&path, model, DIM).unwrap().expect("rewritten");
         assert_eq!(back.len(), live, "{name}: the file is rewritten");
     }
+}
+
+// ---- recall and latency at scale (ignored; run one at a time, in release) ----
+//
+//   cargo test -p rr-core --release --test hnsw -- --ignored --nocapture recall_at_1m_synthetic
+//   RR_MODELS_SRC=bench/.cache/models RR_CORPUS=bench/data/corpora/corpus-100k \
+//       cargo test -p rr-core --release --test hnsw -- --ignored --nocapture recall_on_corpus_100k
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+fn rss_mb() -> f64 {
+    memory_stats::memory_stats().map_or(0.0, |m| m.physical_mem as f64 / 1e6)
+}
+
+/// Recall@100 against exact search and latency, unfiltered and with filters keeping 10% and 1%.
+fn measure(v: &Vectors, queries: &[Vec<f32>], label: &str) {
+    let ten = |r: i64| r % 10 == 0;
+    let one = |r: i64| r % 100 == 0;
+    let live = v.file().len();
+    for q in queries.iter().take(20) {
+        v.search(q, 100, None).unwrap();
+    }
+    let modes: [(&str, Option<Filter<'_>>, usize); 3] = [
+        ("unfiltered", None, live),
+        ("10% filter", Some(&ten), live / 10),
+        ("1% filter", Some(&one), live / 100),
+    ];
+    for (name, filter, matching) in modes {
+        let (mut lat, mut rec) = (Vec::new(), 0.0);
+        let mut route = Route::Exact;
+        for q in queries {
+            let t = std::time::Instant::now();
+            let (hits, r) = v
+                .search_routed(q, 100, filter.map(|f| (f, matching)))
+                .unwrap();
+            lat.push(t.elapsed().as_secs_f64() * 1e3);
+            route = r;
+            rec += recall(&v.file().search(q, 100, filter).unwrap(), &hits);
+        }
+        lat.sort_by(f64::total_cmp);
+        eprintln!(
+            "{label} {name:>10}: route {route:?}, recall@100 {:.4}, p50 {:.2} ms, p95 {:.2} ms",
+            rec / queries.len() as f64,
+            percentile(&lat, 0.5),
+            percentile(&lat, 0.95),
+        );
+    }
+    // What exact search costs for the same filters, for scale.
+    for (name, filter) in [
+        ("10% filter", Some(&ten as Filter<'_>)),
+        ("1% filter", Some(&one as Filter<'_>)),
+    ] {
+        let mut lat: Vec<f64> = queries
+            .iter()
+            .take(50)
+            .map(|q| {
+                let t = std::time::Instant::now();
+                v.file().search(q, 100, filter).unwrap();
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        lat.sort_by(f64::total_cmp);
+        eprintln!(
+            "{label} exact {name}: p50 {:.2} ms, p95 {:.2} ms",
+            percentile(&lat, 0.5),
+            percentile(&lat, 0.95)
+        );
+    }
+    // Exact search for scale.
+    let mut lat: Vec<f64> = queries
+        .iter()
+        .take(50)
+        .map(|q| {
+            let t = std::time::Instant::now();
+            v.file().search(q, 100, None).unwrap();
+            t.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    lat.sort_by(f64::total_cmp);
+    eprintln!(
+        "{label} exact (f16 scan): p50 {:.2} ms, p95 {:.2} ms",
+        percentile(&lat, 0.5),
+        percentile(&lat, 0.95)
+    );
+}
+
+fn report_index(v: &mut Vectors, conn: &rusqlite::Connection, dir: &Path, label: &str) {
+    let rss0 = rss_mb();
+    let t = std::time::Instant::now();
+    let added = v.index_catch_up(conn).unwrap();
+    let secs = t.elapsed().as_secs_f64();
+    v.save_index(conn).unwrap();
+    let size = std::fs::metadata(Hnsw::path(dir, v.model_id()))
+        .unwrap()
+        .len();
+    eprintln!(
+        "{label} catch-up: {added} rows in {secs:.1} s = {:.0} rows/s; index file {:.0} MB; RSS {:.0} MB (+{:.0} MB)",
+        added as f64 / secs,
+        size as f64 / 1e6,
+        rss_mb(),
+        rss_mb() - rss0,
+    );
+    let t = std::time::Instant::now();
+    let again = Hnsw::open(conn, dir, v.model_id(), v.file().dim()).unwrap();
+    eprintln!(
+        "{label} reopen: {} rows in {:.2} s",
+        again.len(),
+        t.elapsed().as_secs_f64()
+    );
+}
+
+#[test]
+#[ignore = "1M vectors: minutes and several GB of memory"]
+fn recall_at_1m_synthetic() {
+    let (n, clusters): (usize, usize) = (1_000_000, 1000);
+    let t = std::time::Instant::now();
+    let mut rng = Rng::new(21);
+    let centres: Vec<Vec<f32>> = (0..clusters)
+        .map(|_| (0..DIM).map(|_| rng.gauss()).collect())
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let per = n.div_ceil(threads);
+    let vecs: Vec<Vec<f32>> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                let centres = &centres;
+                s.spawn(move || {
+                    let mut rng = Rng::new(1000 + t as u64);
+                    (t * per..((t + 1) * per).min(n))
+                        .map(|i| {
+                            let mut v: Vec<f32> = centres[i % clusters]
+                                .iter()
+                                .map(|x| x + 0.7 * rng.gauss())
+                                .collect();
+                            normalise(&mut v);
+                            v
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    eprintln!(
+        "generated {} vectors in {:.1} s",
+        vecs.len(),
+        t.elapsed().as_secs_f64()
+    );
+    // RR_HNSW_DIR keeps the store between runs (to tune the search without rebuilding).
+    let keep = std::env::var("RR_HNSW_DIR")
+        .ok()
+        .map(std::path::PathBuf::from);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = keep.as_deref().unwrap_or(tmp.path()).to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = std::time::Instant::now();
+    let store = if Vectors::path(&dir, 1).exists() {
+        Store::open(dir.join("memory.db")).unwrap()
+    } else {
+        seeded(&dir, &vecs)
+    };
+    eprintln!("vector file ready in {:.1} s", t.elapsed().as_secs_f64());
+    let queries: Vec<Vec<f32>> = {
+        let mut rng = Rng::new(77);
+        (0..200)
+            .map(|i| {
+                let mut v: Vec<f32> = centres[i % clusters]
+                    .iter()
+                    .map(|x| x + 0.7 * rng.gauss())
+                    .collect();
+                normalise(&mut v);
+                v
+            })
+            .collect()
+    };
+    drop(vecs);
+    let mut cfg = rr_core::config::VectorStorage::default();
+    if let Some(o) = std::env::var("RR_OVERSAMPLE")
+        .ok()
+        .and_then(|x| x.parse().ok())
+    {
+        cfg.hnsw_oversample = o;
+    }
+    let mut v = Vectors::open(store.conn(), &dir, 1, DIM, &cfg).unwrap();
+    report_index(&mut v, store.conn(), &dir, "1M synthetic");
+    measure(&v, &queries, "1M synthetic");
+}
+
+#[test]
+#[ignore = "embeds corpus-100k with bge-small: needs RR_MODELS_SRC and RR_CORPUS, takes minutes"]
+fn recall_on_corpus_100k() {
+    let (Ok(src), Ok(corpus)) = (std::env::var("RR_MODELS_SRC"), std::env::var("RR_CORPUS")) else {
+        eprintln!("RR_MODELS_SRC and RR_CORPUS are not set; skipping");
+        return;
+    };
+    // RR_HNSW_DIR keeps the embedded store between runs (embedding takes minutes).
+    let keep = std::env::var("RR_HNSW_DIR")
+        .ok()
+        .map(std::path::PathBuf::from);
+    let (tmp, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir_path = keep.unwrap_or_else(|| tmp.path().to_path_buf());
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let dir = &dir_path;
+    let mut cfg = Config::default();
+    cfg.models.dir = Some(models.path().to_string_lossy().into_owned());
+    cfg.models.download = false;
+    if let Some(o) = std::env::var("RR_OVERSAMPLE")
+        .ok()
+        .and_then(|x| x.parse().ok())
+    {
+        cfg.vectors.hnsw_oversample = o;
+    }
+    let spec = rr_core::models::embedder_spec(cfg.models.embedder.as_deref().unwrap()).unwrap();
+    rr_core::models::install_from(spec, Path::new(&src), models.path()).unwrap();
+    let mut eng = Engine::open(dir, cfg).unwrap();
+    let fresh = eng.vectors().unwrap().file().is_empty();
+
+    let t = std::time::Instant::now();
+    let text = std::fs::read_to_string(Path::new(&corpus).join("sources.jsonl")).unwrap();
+    for line in text.lines().filter(|_| fresh) {
+        let d: serde_json::Value = serde_json::from_str(line).unwrap();
+        let str_of = |k: &str| d[k].as_str().unwrap_or_default().to_owned();
+        let mut doc = Document {
+            id: str_of("id"),
+            time: str_of("time"),
+            ..Document::default()
+        };
+        if let Some(turns) = d["turns"].as_array() {
+            for t in turns {
+                doc.parts
+                    .push(t["content"].as_str().unwrap_or_default().to_owned());
+                doc.speakers
+                    .push(t["role"].as_str().unwrap_or_default().to_owned());
+            }
+            doc.text = doc.parts.join("\n\n");
+        } else {
+            doc.text = str_of("text");
+        }
+        eng.ingest(&str_of("namespace"), &[doc]).unwrap();
+    }
+    eprintln!("ingested in {:.1} s", t.elapsed().as_secs_f64());
+    let t = std::time::Instant::now();
+    eng.run_jobs().unwrap();
+    let (live, saved) = {
+        let v = eng.vectors().unwrap();
+        (v.file().len(), v.index_stats())
+    };
+    eprintln!(
+        "embedded {live} chunks and indexed {} in {:.1} s",
+        saved.len,
+        t.elapsed().as_secs_f64()
+    );
+    let (embedder, _) = eng.embedder().unwrap();
+    let qtext = std::fs::read_to_string(Path::new(&corpus).join("queries.jsonl")).unwrap();
+    let queries: Vec<Vec<f32>> = qtext
+        .lines()
+        .take(200)
+        .map(|l| {
+            let d: serde_json::Value = serde_json::from_str(l).unwrap();
+            embedder.query(d["text"].as_str().unwrap()).unwrap()
+        })
+        .collect();
+    let model = eng.vectors().unwrap().model_id();
+    let mut v = eng.vectors().unwrap();
+    v.save_index(eng.store().conn()).unwrap();
+    let size = std::fs::metadata(Hnsw::path(dir, model)).unwrap().len();
+    eprintln!(
+        "100k real: index file {:.1} MB, RSS {:.0} MB",
+        size as f64 / 1e6,
+        rss_mb()
+    );
+    measure(&v, &queries, "100k real");
+    let t = std::time::Instant::now();
+    let again = Hnsw::open(eng.store().conn(), dir, model, DIM).unwrap();
+    eprintln!(
+        "100k real reopen: {} rows in {:.2} s",
+        again.len(),
+        t.elapsed().as_secs_f64()
+    );
 }
