@@ -35,7 +35,8 @@ pub struct VectorStorage {
     /// Fewest live vectors for which the HNSW index is built and used (below it, exact search
     /// is fast enough and there is no index file).
     pub hnsw_min: usize,
-    /// A filter keeping less than this share of the live vectors is answered by exact search.
+    /// A filter keeping less than this share of the live vectors is answered by exact search
+    /// (at 1M vectors the HNSW predicate path only beats it, at recall@100 0.99, above about 50%).
     pub exact_share: f64,
     /// Candidates the HNSW search asks for per result wanted, before f16 rescoring.
     pub hnsw_oversample: usize,
@@ -48,7 +49,7 @@ impl Default for VectorStorage {
         Self {
             sqlite_copy: false,
             hnsw_min: 20_000,
-            exact_share: 0.05,
+            exact_share: 0.5,
             hnsw_oversample: 8,
             hnsw_save_every: 10_000,
         }

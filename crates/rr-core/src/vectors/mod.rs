@@ -36,9 +36,10 @@ use crate::error::{Error, Result};
 use crate::models::Embedder;
 use crate::store::{now_ms, text};
 
-/// Search list size a filter keeping the whole store would need; the search list is this divided
-/// by the share of vectors the filter keeps (tuned so a 10% filter keeps recall@100 of at least 0.99).
-const FILTER_EXPANSION: usize = 512;
+/// Smallest search list for a filtered HNSW search: with a filter that follows the vectors'
+/// clusters (a namespace, say) the graph walk needs this much to keep recall@100 at 0.99 (1M
+/// vectors, filter keeping 20-80%).
+const FILTER_EXPANSION: usize = 8192;
 
 /// Chunks embedded per batch (one inference batch set, one file write, one transaction).
 pub const BATCH: usize = 64;
@@ -426,6 +427,19 @@ impl Vectors {
         Ok(done)
     }
 
+    /// Closing: saves the HNSW index only when enough changed to be worth rewriting the file
+    /// (`vectors.hnsw_save_every / 10` unsaved changes, or no file yet). What is left unsaved is
+    /// exact-scanned by search and caught up from the vector file on the next open, which needs
+    /// no embedding.
+    pub fn close_index(&mut self, conn: &Connection) -> Result<()> {
+        let worth = self.hnsw.unsaved() >= (self.cfg.hnsw_save_every / 10).max(1);
+        let no_file = !Hnsw::path(&self.dir, self.model_id).exists();
+        if !self.hnsw.is_empty() && self.hnsw.unsaved() > 0 && (worth || no_file) {
+            self.hnsw.save(conn, &self.dir, self.model_id)?;
+        }
+        Ok(())
+    }
+
     /// Saves the HNSW index if anything changed since the last save.
     pub fn save_index(&mut self, conn: &Connection) -> Result<()> {
         if self.hnsw.unsaved() > 0 && !self.hnsw.is_empty() {
@@ -463,9 +477,12 @@ impl Vectors {
         }
         let accept = |r: i64| self.file.contains(r) && f.is_none_or(|f| f(r));
         let n = self.cfg.hnsw_oversample.max(1) * k;
-        // A filter thins the graph walk: the search list grows as the share kept shrinks.
-        let share = filter.map_or(1.0, |(_, c)| (c as f64 / live as f64).max(0.001));
-        let expansion = n.max((FILTER_EXPANSION as f64 / share) as usize).min(live);
+        // A filter thins the graph walk, so it needs a long search list to keep recall.
+        let expansion = if filter.is_some() {
+            n.max(FILTER_EXPANSION).min(live)
+        } else {
+            n
+        };
         let mut ids = self.hnsw.candidates(query, n, expansion, accept)?;
         let mark = self.hnsw.high_water();
         if self.file.high_water() > mark {

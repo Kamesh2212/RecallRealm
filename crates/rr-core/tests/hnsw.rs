@@ -451,17 +451,33 @@ fn filtered_recall_1_percent_uses_exact() {
 }
 
 #[test]
-fn filtered_recall_10_percent() {
+fn filtered_recall_10_percent_uses_exact() {
     let dir = tempfile::tempdir().unwrap();
     let vecs = clustered(20_000, 200, DIM, 13);
     let store = seeded(dir.path(), &vecs);
     let mut v = Vectors::open(store.conn(), dir.path(), 1, DIM, &routed_config(1000)).unwrap();
     v.index_catch_up(store.conn()).unwrap();
     let keep = |r: i64| r % 10 == 0;
+    for q in &queries_for(50, 200, DIM, 13) {
+        let (hits, route) = v.search_routed(q, 100, Some((&keep, 2000))).unwrap();
+        assert_eq!(route, Route::Exact);
+        assert_eq!(hits, v.file().search(q, 100, Some(&keep)).unwrap());
+    }
+}
+
+#[test]
+fn filtered_recall_60_percent_uses_hnsw() {
+    let dir = tempfile::tempdir().unwrap();
+    let vecs = clustered(20_000, 200, DIM, 13);
+    let store = seeded(dir.path(), &vecs);
+    let mut v = Vectors::open(store.conn(), dir.path(), 1, DIM, &routed_config(1000)).unwrap();
+    v.index_catch_up(store.conn()).unwrap();
+    // Follows the clusters (rowid and cluster are tied), the hard case for a filtered walk.
+    let keep = |r: i64| r % 10 < 6;
     let queries = queries_for(200, 200, DIM, 13);
     let mut total = 0.0;
     for q in &queries {
-        let (hits, route) = v.search_routed(q, 100, Some((&keep, 2000))).unwrap();
+        let (hits, route) = v.search_routed(q, 100, Some((&keep, 12_000))).unwrap();
         assert_eq!(route, Route::Hnsw);
         assert!(hits.iter().all(|h| keep(h.rowid)));
         total += recall(&v.file().search(q, 100, Some(&keep)).unwrap(), &hits);
@@ -508,7 +524,8 @@ fn search_never_returns_removed_or_unindexed_rows() {
         assert!(hits.iter().all(|h| v.file().contains(h.rowid)), "query {i}");
         assert!(hits.iter().all(|h| h.rowid > 200), "removed rows returned");
         let exact = v.file().search(q, 50, None).unwrap();
-        assert!(recall(&exact, &hits) >= 0.9, "query {i}");
+        // A stale index may cost some recall (its removed rows waste candidates), never results.
+        assert!(recall(&exact, &hits) >= 0.8, "query {i}");
         if i >= 2500 {
             assert_eq!(
                 hits[0].rowid,
@@ -601,6 +618,10 @@ fn delete_drops_the_index_file_and_search_stays_exact() {
     eng.ingest("ns", &docs("f", 0..600)).unwrap();
     eng.ingest("ns", &[victim_doc(40)]).unwrap();
     eng.run_jobs_with(&Fake).unwrap();
+    eng.vectors()
+        .unwrap()
+        .save_index(eng.store().conn())
+        .unwrap();
     drop(eng);
 
     let mut eng = Engine::open(dir.path(), del_config(models.path())).unwrap();
@@ -660,6 +681,10 @@ fn delete_leftover_drops_index_on_open() {
     eng.ingest("ns", &docs("f", 0..600)).unwrap();
     eng.ingest("ns", &[victim_doc(40)]).unwrap();
     eng.run_jobs_with(&Fake).unwrap();
+    eng.vectors()
+        .unwrap()
+        .save_index(eng.store().conn())
+        .unwrap();
     let wins = code_windows(&eng, &victim_rowids(&eng));
     drop(eng);
     assert_eq!(index_files(dir.path()).len(), 1);
@@ -845,6 +870,41 @@ fn measure(v: &Vectors, queries: &[Vec<f32>], label: &str) {
     );
 }
 
+/// Latency and recall of the HNSW predicate path against the exact route at several filter
+/// shares. `v` must have `exact_share` 0 so that every filtered search takes the HNSW path.
+fn crossover(v: &Vectors, queries: &[Vec<f32>], label: &str) {
+    let live = v.file().len();
+    let shares: Vec<i64> = std::env::var("RR_SHARES").map_or(vec![1, 5, 10, 20, 30, 50, 80], |x| {
+        x.split(',').map(|p| p.parse().unwrap()).collect()
+    });
+    for pct in shares {
+        let keep = move |r: i64| (r % 100) < pct;
+        let matching = live * pct as usize / 100;
+        let queries = &queries[..queries.len().min(100)];
+        let (mut h_lat, mut e_lat, mut rec) = (Vec::new(), Vec::new(), 0.0);
+        for q in queries {
+            let t = std::time::Instant::now();
+            let (hits, route) = v.search_routed(q, 100, Some((&keep, matching))).unwrap();
+            h_lat.push(t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(route, Route::Hnsw);
+            let t = std::time::Instant::now();
+            let exact = v.file().search(q, 100, Some(&keep)).unwrap();
+            e_lat.push(t.elapsed().as_secs_f64() * 1e3);
+            rec += recall(&exact, &hits);
+        }
+        h_lat.sort_by(f64::total_cmp);
+        e_lat.sort_by(f64::total_cmp);
+        eprintln!(
+            "{label} share {pct:>2}%: hnsw recall {:.4} p50 {:.1} p95 {:.1} ms | exact p50 {:.1} p95 {:.1} ms",
+            rec / queries.len() as f64,
+            percentile(&h_lat, 0.5),
+            percentile(&h_lat, 0.95),
+            percentile(&e_lat, 0.5),
+            percentile(&e_lat, 0.95),
+        );
+    }
+}
+
 fn report_index(v: &mut Vectors, conn: &rusqlite::Connection, dir: &Path, label: &str) {
     let rss0 = rss_mb();
     let t = std::time::Instant::now();
@@ -944,7 +1004,15 @@ fn recall_at_1m_synthetic() {
     }
     let mut v = Vectors::open(store.conn(), &dir, 1, DIM, &cfg).unwrap();
     report_index(&mut v, store.conn(), &dir, "1M synthetic");
-    measure(&v, &queries, "1M synthetic");
+    if std::env::var("RR_ONLY_CROSS").is_err() {
+        measure(&v, &queries, "1M synthetic");
+    }
+    let hnsw_only = rr_core::config::VectorStorage {
+        exact_share: 0.0,
+        ..cfg.clone()
+    };
+    let v2 = Vectors::open(store.conn(), &dir, 1, DIM, &hnsw_only).unwrap();
+    crossover(&v2, &queries, "1M synthetic");
 }
 
 #[test]
@@ -1031,6 +1099,12 @@ fn recall_on_corpus_100k() {
         rss_mb()
     );
     measure(&v, &queries, "100k real");
+    let hnsw_only = rr_core::config::VectorStorage {
+        exact_share: 0.0,
+        ..eng.config().vectors.clone()
+    };
+    let v2 = Vectors::open(eng.store().conn(), dir, model, DIM, &hnsw_only).unwrap();
+    crossover(&v2, &queries, "100k real");
     let t = std::time::Instant::now();
     let again = Hnsw::open(eng.store().conn(), dir, model, DIM).unwrap();
     eprintln!(
@@ -1038,4 +1112,107 @@ fn recall_on_corpus_100k() {
         again.len(),
         t.elapsed().as_secs_f64()
     );
+}
+
+// ---- closing is cheap ----
+
+#[test]
+fn a_close_with_few_unsaved_adds_does_not_rewrite_the_file() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Closing saves from 2000 / 10 = 200 unsaved changes on.
+    let cfg = || config(models.path(), 100, 2000);
+    let mut eng = Engine::open(dir.path(), cfg()).unwrap();
+    eng.ingest("ns", &docs("f", 0..1500)).unwrap();
+    eng.run_jobs_with(&Fake).unwrap();
+    drop(eng);
+    let model_file = index_files(dir.path())
+        .pop()
+        .expect("saved by the first close");
+    let saved = std::fs::read(&model_file).unwrap();
+
+    // A few appends: indexed in memory, but the close leaves the file alone.
+    let mut eng = Engine::open(dir.path(), cfg()).unwrap();
+    eng.ingest("ns", &docs("g", 0..20)).unwrap();
+    eng.run_jobs_with(&Fake).unwrap();
+    assert_eq!(eng.vectors().unwrap().index_stats().unsaved, 20);
+    drop(eng);
+    assert_eq!(std::fs::read(&model_file).unwrap(), saved, "file untouched");
+
+    // The next open still finds them: by the exact scan above the mark, then by catch-up.
+    let mut eng = Engine::open(dir.path(), cfg()).unwrap();
+    {
+        let v = eng.vectors().unwrap();
+        let s = v.index_stats();
+        assert_eq!(s.len, 1500);
+        assert!(s.high_water < v.file().high_water());
+        for i in 0..20 {
+            let q = fake_vector(&format!(
+                "Document {i} of the g series, about topic {}.",
+                i * 7
+            ));
+            let (hits, route) = v.search_routed(&q, 5, None).unwrap();
+            assert_eq!(route, Route::Hnsw);
+            assert_eq!(hits[0], v.file().search(&q, 1, None).unwrap()[0]);
+            assert!(hits[0].score > 0.99, "the appended row itself comes first");
+        }
+    }
+    let t = std::time::Instant::now();
+    eng.run_jobs_with(&Fake).unwrap();
+    eprintln!("catch-up of 20 appended rows on open: {:?}", t.elapsed());
+    let s = eng.vectors().unwrap().index_stats();
+    assert_eq!((s.added_since_open, s.len), (20, 1520));
+}
+
+#[test]
+#[ignore = "needs the 1M store kept by recall_at_1m_synthetic (RR_HNSW_DIR)"]
+fn tail_catch_up_at_1m() {
+    let Ok(dir) = std::env::var("RR_HNSW_DIR") else {
+        eprintln!("RR_HNSW_DIR is not set; skipping");
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let store = Store::open(dir.join("memory.db")).unwrap();
+    let cfg = rr_core::config::VectorStorage::default();
+    // The most a close leaves unsaved: just under hnsw_save_every / 10 rows appended.
+    let tail = cfg.hnsw_save_every / 10 - 1;
+    let mut file = VectorFile::open(Vectors::path(&dir, 1), 1, DIM).unwrap();
+    let base = file.high_water();
+    let vecs = clustered(tail, 1000, DIM, 21);
+    let items: Vec<(i64, u64, &[f32])> = vecs
+        .iter()
+        .enumerate()
+        .map(|(j, v)| (base + 1 + j as i64, 0, v.as_slice()))
+        .collect();
+    file.add(&items, Some(base + tail as i64)).unwrap();
+    store
+        .conn()
+        .execute(
+            "UPDATE index_state SET high_water = ?1 WHERE name = 'vector:1'",
+            [base + tail as i64],
+        )
+        .unwrap();
+    drop(file);
+
+    let t = std::time::Instant::now();
+    let mut v = Vectors::open(store.conn(), &dir, 1, DIM, &cfg).unwrap();
+    eprintln!(
+        "open (load saved index): {:.2} s",
+        t.elapsed().as_secs_f64()
+    );
+    let q = &vecs[0];
+    let t = std::time::Instant::now();
+    let (hits, route) = v.search_routed(q, 100, None).unwrap();
+    eprintln!(
+        "search with {tail} unindexed rows (exact tail scan): {:.1} ms, route {route:?}, top hit {}",
+        t.elapsed().as_secs_f64() * 1e3,
+        hits[0].rowid
+    );
+    assert_eq!(hits[0].rowid, base + 1);
+    let t = std::time::Instant::now();
+    let added = v.index_catch_up(store.conn()).unwrap();
+    eprintln!(
+        "catch-up of {added} rows on open: {:.3} s",
+        t.elapsed().as_secs_f64()
+    );
+    assert_eq!(added, tail);
 }

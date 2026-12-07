@@ -317,11 +317,11 @@ impl Engine {
 }
 
 impl Drop for Engine {
-    /// Saves the HNSW index if it changed since its last save.
+    /// Saves the HNSW index if enough changed since its last save (see `Vectors::close_index`).
     fn drop(&mut self) {
         if let Some(v) = &self.vectors {
             let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(e) = v.save_index(self.store.conn()) {
+            if let Err(e) = v.close_index(self.store.conn()) {
                 tracing::warn!(error = %e, "could not save the hnsw index");
             }
         }
