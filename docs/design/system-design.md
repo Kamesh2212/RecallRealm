@@ -67,15 +67,16 @@ New benchmark families that MemPalace does not publish (multi-hop, current-vs-pa
  │               → PPR activation (if needed) → rerank → pack → results + trace    │
  └──────────────────────────────────────────────────────────────────────────────────┘
           │                         │                              │
-   memory.db (SQLite, WAL)    vectors.usearch (mmap)          models/ (ONNX, GGUF via
-   sources, spans, entities,  the only vector copy by default; local runtime; loaded
-   edges, events, facts,      rebuilt by re-embedding text,   on first use, unloaded
-   context, jobs, FTS5        caught up by high-water mark    when idle)
+   memory.db (SQLite, WAL)    vectors-<model>.rrv (the vector  models/ (ONNX, GGUF via
+   sources, spans, entities,  copy of record, append-only);  local runtime; loaded
+   edges, events, facts,      hnsw-<model>.rri (HNSW index,   on first use, unloaded
+   context, jobs, FTS5        derived, rebuildable by        when idle)
+                              re-embedding text)
 ```
 
 - **One engine owns a store.** An exclusive lock file decides whether the engine runs embedded (inside the SDK, harness or CLI) or as the daemon. All writes go through whichever holds the lock. This removes the lock and index-divergence problems seen in MemPalace (ADR-0008).
 - **Why a daemon at all.** Writes alone would not need one; warm models and a loaded index do, because loading them takes seconds and the hook budget is 50 ms. Models load on first use and unload after an idle timeout, so the idle daemon stays small.
-- **One file is the truth.** `memory.db` holds all canonical data and all small derived data. The vector index is a separate file that can always be rebuilt by re-embedding the text.
+- **One file is the truth.** `memory.db` holds all canonical data and all small derived data. The vectors live beside it in one `vectors-<model>.rrv` log per model (the vector copy of record, with an optional f16 copy in SQLite), and each has an `hnsw-<model>.rri` index derived from that log. Any vector file can always be rebuilt by re-embedding the text.
 - **Clients are thin.** A hook call is a small native binary that sends one IPC message and exits. Without a running engine, a client can still run keyword search by opening SQLite read-only.
 
 ## 5. Data model
@@ -212,7 +213,7 @@ A procedure stores its steps, preconditions, the episodes it came from, and outc
 
 - **Secret redaction** at ingest (§6).
 - **Retrieved memories are data, not instructions.** Every result delivered to an AI is wrapped and labelled as quoted memory, to defend against memory poisoning (stored text that tries to instruct the agent).
-- **Real deletion.** Deleting a source removes its text, spans, chunks, derived items, keyword index rows, vectors and index entries in one operation. `secure_delete` overwrites the freed pages, the WAL is truncated, and the stored hash is erased so the text cannot be confirmed by guessing. This reconciles "immutable evidence" with the user's right to delete. Per-source keys ("crypto-shredding") are deferred until backups or sync exist, because only those copies cannot be rewritten (ADR-0012).
+- **Real deletion.** Deleting a source removes its text, spans, chunks, derived items, keyword index rows and vector rows in one transaction, and records the deleted chunks so their vectors are removed from the `.rrv` files (rewritten without them) and the `.rri` index is deleted until rebuilt. `secure_delete` overwrites the freed pages, the WAL is checkpointed and truncated, and the content hashes are deleted with their rows, so the text cannot be confirmed by guessing. Migration backups made before the deletion keep the old text (a known limit). This reconciles "immutable evidence" with the user's right to delete. Per-source keys ("crypto-shredding") are deferred until backups or sync exist, because only those copies cannot be rewritten (ADR-0012).
 - **Optional encryption at rest** for the whole database (SQLCipher).
 - **Namespaces** separate users and agents. Context scope is enforced as a filter, not a ranking hint.
 - **No telemetry, ever.**
@@ -235,7 +236,7 @@ Summary (rationale in the ADRs):
 | Core runtime | Rust, tokio. One engine per store (embedded or daemon, decided by a lock file) | 0001, 0008 |
 | Canonical store | SQLite (WAL) via rusqlite, bundled, `secure_delete` on | 0002 |
 | Keyword search | Contentless SQLite FTS5 (`contentless_delete=1`). Tantivy if benchmarks require it | 0004 |
-| Vector index | usearch HNSW, mmap, int8/binary codes with f16 rescoring, filtered search, high-water-mark catch-up. In-process exact search as fallback and for small stores | 0003 |
+| Vector index | usearch HNSW (`hnsw-<model>.rri`, loaded into RAM, not mmap yet) with int8 codes, f16 rescoring and filtered search; caught up from the `.rrv` log by high-water mark. Exact f16 scan of the `.rrv` file as fallback and for small or highly filtered stores | 0003 |
 | Embeddings | ONNX Runtime (`ort`). Model chosen by benchmark among bge-small / bge-m3, EmbeddingGemma-300M, nomic-embed v1.5, Qwen3-Embedding-0.6B. Matryoshka preferred. Every vector versioned | 0005 |
 | Reranker | Small cross-encoder via ONNX, int8 | 0006 |
 | Entities and dates | GLiNER-class model via ONNX, rule-based date parser | 0010 |
