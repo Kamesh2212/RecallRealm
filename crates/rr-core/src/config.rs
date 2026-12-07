@@ -166,6 +166,8 @@ pub enum Aggregation {
 pub struct Retrieval {
     /// Candidates taken from each list.
     pub pool: usize,
+    /// Chunks each list fetches before aggregation; must cover `pool` sources.
+    pub chunk_candidates: usize,
     /// RRF constant k in `w / (k + rank)`.
     pub rrf_k: f32,
     /// Weight of the vector list.
@@ -207,6 +209,7 @@ impl Default for Retrieval {
     fn default() -> Self {
         Self {
             pool: 50,
+            chunk_candidates: 400,
             rrf_k: 60.0,
             w_vector: 1.0,
             w_bm25: 1.0,
