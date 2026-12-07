@@ -113,7 +113,7 @@ impl Engine {
                 &dir,
                 *id,
                 e.dim(),
-                config.vectors.sqlite_copy,
+                &config.vectors,
             )?))),
             None => None,
         };
@@ -235,7 +235,9 @@ impl Engine {
             return Ok(0);
         };
         let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
-        v.catch_up(self.store.conn(), encoder)
+        let n = v.catch_up(self.store.conn(), encoder)?;
+        v.index_catch_up(self.store.conn())?;
+        Ok(n)
     }
 
     /// The best `k` chunks of `namespace` for `query` by BM25 alone, as (chunk rowid, score),
@@ -312,6 +314,18 @@ impl Engine {
 
     /// Closes the engine and releases the store lock. Dropping it does the same.
     pub fn close(self) {}
+}
+
+impl Drop for Engine {
+    /// Saves the HNSW index if enough changed since its last save (see `Vectors::close_index`).
+    fn drop(&mut self) {
+        if let Some(v) = &self.vectors {
+            let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(e) = v.close_index(self.store.conn()) {
+                tracing::warn!(error = %e, "could not save the hnsw index");
+            }
+        }
+    }
 }
 
 /// The `unindex` job: drops a removed chunk from the keyword index, then from the vectors.
