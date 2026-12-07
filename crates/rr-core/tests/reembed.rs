@@ -28,7 +28,6 @@ impl Fake {
     fn a() -> Self {
         Self::new(384, "a")
     }
-    #[allow(dead_code)] // used from step 3 on
     fn b() -> Self {
         Self::new(768, "b")
     }
@@ -81,7 +80,6 @@ fn docs(tag: &str, range: std::ops::Range<usize>) -> Vec<Document> {
         .collect()
 }
 
-#[allow(dead_code)] // used from step 3 on
 fn doc_text(tag: &str, i: usize) -> String {
     format!("Document {i} of the {tag} series, about topic {}.", i * 7)
 }
@@ -213,11 +211,36 @@ fn gc_removes_only_other_models() {
 
 /// A store with `n` documents embedded by bge-small (fake A), reopened with bge-base configured.
 fn changed_store(dir: &Path, models: &Path, n: usize) -> Engine {
-    let mut eng = Engine::open(dir, config(models, "bge-small")).unwrap();
+    changed_store_with(dir, models, n, &|_| {})
+}
+
+/// Like [`changed_store`], with `tweak` applied to both configurations.
+fn changed_store_with(dir: &Path, models: &Path, n: usize, tweak: &dyn Fn(&mut Config)) -> Engine {
+    let mut c = config(models, "bge-small");
+    tweak(&mut c);
+    let mut eng = Engine::open(dir, c).unwrap();
     eng.ingest("ns", &docs("a", 0..n)).unwrap();
     eng.run_jobs_with(&Fake::a()).unwrap();
     drop(eng);
-    Engine::open(dir, config(models, "bge-base")).unwrap()
+    let mut c = config(models, "bge-base");
+    tweak(&mut c);
+    Engine::open(dir, c).unwrap()
+}
+
+fn building(eng: &Engine) -> Option<BuildProgress> {
+    eng.embedder_status().unwrap().unwrap().building
+}
+
+/// Vector search through the engine equals exact search over the active model's file, finds
+/// `text` first, and returns `k` hits.
+fn assert_search(eng: &Engine, enc: &Fake, text: &str, k: usize) {
+    let q = enc.vector(text);
+    let hits = eng.vector_search_vec(&q, k).unwrap();
+    assert_eq!(hits.len(), k);
+    let v = eng.vectors().unwrap();
+    assert_eq!(v.file().dim(), enc.dim);
+    assert_eq!(hits, v.file().search(&q, k, None).unwrap());
+    assert!(hits[0].score > 0.999, "{text}: {:?}", hits[0]);
 }
 
 #[test]
@@ -290,4 +313,130 @@ fn unloadable_active_model_reports_an_error() {
     // The vectors are still there, and searchable with an encoded query.
     let q = Fake::a().vector(&doc_text("a", 3));
     assert_eq!(eng.vector_search_vec(&q, 3).unwrap().len(), 3);
+}
+
+// ---- step 3: budgeted build, swap, GC ----
+
+#[test]
+fn search_works_throughout_a_model_change() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut eng = changed_store_with(dir.path(), models.path(), 200, &|c| {
+        c.vectors.reembed_budget = 50;
+    });
+    let (a, b) = (Fake::a(), Fake::b());
+    let b_id = model_id(eng.store().conn(), "bge-base");
+    let mut rounds = 0;
+    let mut i = 0;
+    while building(&eng).is_some() {
+        eng.ingest("ns", &docs("n", i..i + 3)).unwrap();
+        i += 3;
+        eng.run_jobs_with_models(&a, &b).unwrap();
+        if building(&eng).is_none() {
+            break;
+        }
+        // The old model answers, including for the documents ingested during the build.
+        assert_search(&eng, &a, &doc_text("a", 17), 10);
+        assert_search(&eng, &a, &doc_text("n", i - 1), 10);
+        rounds += 1;
+        assert!(rounds < 20, "the build does not converge");
+    }
+    assert!(rounds >= 3, "the build took {rounds} rounds");
+    assert_eq!(eng.embedder_status().unwrap().unwrap().active, b_id);
+    assert_search(&eng, &b, &doc_text("a", 17), 10);
+    assert_search(&eng, &b, &doc_text("n", i - 1), 10);
+    // New documents now go to the new model, the only one left.
+    eng.ingest("ns", &docs("m", 0..2)).unwrap();
+    eng.run_jobs_with(&b).unwrap();
+    assert!(eng.building_vectors().is_none());
+    assert_search(&eng, &b, &doc_text("m", 1), 10);
+}
+
+#[test]
+fn swap_waits_for_the_last_chunk() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let total = {
+        let eng = changed_store(dir.path(), models.path(), 40);
+        building(&eng).unwrap().total
+    };
+    let mut c = config(models.path(), "bge-base");
+    c.vectors.reembed_budget = total - 1;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let (a, b) = (Fake::a(), Fake::b());
+    eng.run_jobs_with_models(&a, &b).unwrap();
+    let p = building(&eng).expect("one chunk short: no swap");
+    assert_eq!((p.done, p.total), (total - 1, total));
+    assert_eq!(b.encoded.get(), total - 1);
+    eng.run_jobs_with_models(&a, &b).unwrap();
+    assert!(
+        building(&eng).is_none(),
+        "swapped on the run that completed it"
+    );
+    assert_eq!(b.encoded.get(), total);
+    assert_eq!(eng.vectors().unwrap().file().len(), total);
+}
+
+#[test]
+fn old_model_is_removed_after_the_swap() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tweak = |c: &mut Config| {
+        c.vectors.sqlite_copy = true;
+        c.vectors.hnsw_min = 10;
+        c.vectors.reembed_budget = 0;
+    };
+    let mut eng = changed_store_with(dir.path(), models.path(), 30, &tweak);
+    let conn = eng.store().conn();
+    let (a, b) = (model_id(conn, "bge-small"), model_id(conn, "bge-base"));
+    // Before: the old model has its vector file, index file, rows and marks.
+    assert!(model_files(dir.path()).contains(&format!("hnsw-{a}.rri")));
+    assert!(index_state_names(conn).contains(&format!("hnsw-{a}")));
+    eng.run_jobs_with_models(&Fake::a(), &Fake::b()).unwrap();
+    assert!(building(&eng).is_none());
+    drop(eng); // saves the new model's index
+    assert_eq!(
+        model_files(dir.path()),
+        vec![format!("hnsw-{b}.rri"), format!("vectors-{b}.rrv")]
+    );
+    let eng = Engine::open(dir.path(), config(models.path(), "bge-base")).unwrap();
+    let conn = eng.store().conn();
+    let models_in_copy: Vec<(i64, i64)> = conn
+        .prepare("SELECT model, count(*) FROM vector GROUP BY model")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(models_in_copy, vec![(b, 30)]);
+    assert_eq!(
+        index_state_names(conn),
+        vec![format!("hnsw-{b}"), format!("vector:{b}")]
+    );
+    assert_eq!(
+        state(&eng),
+        Some(EmbedderState {
+            active: b,
+            building: None
+        })
+    );
+}
+
+#[test]
+fn an_empty_store_swaps_at_once() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut eng = changed_store(dir.path(), models.path(), 0);
+    assert!(building(&eng).is_some());
+    let b = Fake::b();
+    eng.run_jobs_with_models(&Fake::a(), &b).unwrap();
+    assert!(building(&eng).is_none());
+    assert_eq!(b.encoded.get(), 0);
+    assert_eq!(eng.vectors().unwrap().file().dim(), 768);
+}
+
+#[test]
+fn run_jobs_with_one_encoder_does_not_build() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut eng = changed_store(dir.path(), models.path(), 10);
+    eng.ingest("ns", &docs("n", 0..2)).unwrap();
+    eng.run_jobs_with(&Fake::a()).unwrap();
+    assert_eq!(building(&eng).unwrap().done, 0);
+    assert_search(&eng, &Fake::a(), &doc_text("n", 1), 5);
 }

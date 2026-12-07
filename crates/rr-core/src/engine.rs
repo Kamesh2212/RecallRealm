@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::codec::Dictionary;
 use crate::config::Config;
@@ -320,20 +320,43 @@ impl Engine {
     /// left, then embeds every chunk not embedded yet with the configured embedder (loading it
     /// if needed). Hooks leave this to a worker pool; batch callers (the SDK, the harness) call
     /// it after ingest.
+    ///
+    /// After a model change, each call also re-embeds up to `vectors.reembed_budget` chunks with
+    /// the new model (search keeps using the old one meanwhile), and once the new model has every
+    /// chunk and its index has caught up, makes it the active model and removes the old one.
     pub fn run_jobs(&mut self) -> Result<jobs::Stats> {
         let stats = self.drain_jobs()?;
-        if let Some(embedder) = self.models.as_ref().and_then(|m| m.active.embedder.clone()) {
-            self.embed_pending(&embedder)?;
-        }
+        let Some(m) = &self.models else {
+            return Ok(stats);
+        };
+        let active = m.active.embedder.clone();
+        let building = m.building.as_ref().and_then(|s| s.embedder.clone());
+        self.embed(
+            active.as_ref().map(|e| e as &dyn Encoder),
+            building.as_ref().map(|e| e as &dyn Encoder),
+        )?;
         Ok(stats)
     }
 
     /// Like [`Engine::run_jobs`], embedding with `encoder` instead of the configured embedder
     /// (it must have the configured model's dimension). For tests and for callers that bring
     /// their own encoder.
+    /// During a model change only the active model is embedded with it; nothing is rebuilt.
     pub fn run_jobs_with(&mut self, encoder: &dyn Encoder) -> Result<jobs::Stats> {
         let stats = self.drain_jobs()?;
-        self.embed_pending(encoder)?;
+        self.embed(Some(encoder), None)?;
+        Ok(stats)
+    }
+
+    /// Like [`Engine::run_jobs`] with `active` standing in for the active model's embedder and
+    /// `building` for the new model's during a model change. For tests.
+    pub fn run_jobs_with_models(
+        &mut self,
+        active: &dyn Encoder,
+        building: &dyn Encoder,
+    ) -> Result<jobs::Stats> {
+        let stats = self.drain_jobs()?;
+        self.embed(Some(active), Some(building))?;
         Ok(stats)
     }
 
@@ -358,15 +381,74 @@ impl Engine {
         )
     }
 
-    /// Embeds the chunks above the vectors' high-water mark; returns how many.
-    fn embed_pending(&mut self, encoder: &dyn Encoder) -> Result<usize> {
+    /// Embeds the chunks above the active model's mark with `active` (all of them: only new
+    /// chunks), then up to the budget of the building model's with `building`, catches both HNSW
+    /// indexes up, and swaps the models when the new one is complete.
+    fn embed(
+        &mut self,
+        active: Option<&dyn Encoder>,
+        building: Option<&dyn Encoder>,
+    ) -> Result<()> {
         let Some(m) = &self.models else {
-            return Ok(0);
+            return Ok(());
         };
-        let mut v = m.active.lock();
-        let n = v.catch_up(self.store.conn(), encoder)?;
-        v.index_catch_up(self.store.conn())?;
-        Ok(n)
+        let conn = self.store.conn();
+        if let Some(enc) = active {
+            let mut v = m.active.lock();
+            v.catch_up(conn, enc)?;
+            v.index_catch_up(conn)?;
+        }
+        let Some(b) = &m.building else {
+            return Ok(());
+        };
+        let complete = {
+            let mut v = b.lock();
+            if let Some(enc) = building {
+                v.catch_up_budget(conn, enc, self.config.vectors.reembed_budget)?;
+            }
+            v.index_catch_up(conn)?;
+            let embedded = vectors::high_water(conn, b.id)? >= vectors::chunk_high_water(conn)?;
+            let indexed = v.file().len() < self.config.vectors.hnsw_min
+                || v.index_stats().high_water >= v.file().high_water();
+            embedded && indexed
+        };
+        if complete {
+            self.swap()?;
+        }
+        Ok(())
+    }
+
+    /// Makes the building model the active one: commits the state, drops the old model's handles,
+    /// then removes its files and rows. A crash after the commit leaves files that the next open's
+    /// garbage collection removes.
+    fn swap(&mut self) -> Result<()> {
+        let conn = self.store.conn();
+        let Some(m) = &mut self.models else {
+            return Ok(());
+        };
+        let Some(new) = m.building.as_ref().map(|s| s.id) else {
+            return Ok(());
+        };
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        vectors::set_embedder_state(
+            &tx,
+            vectors::EmbedderState {
+                active: new,
+                building: None,
+            },
+        )?;
+        tx.commit()?;
+        let old = std::mem::replace(&mut m.active, m.building.take().expect("checked above"));
+        let old_id = old.id;
+        // The old model's files must be closed before they can be removed (Windows).
+        drop(old);
+        vectors::gc(conn, &self.dir, &[new])?;
+        tracing::info!(
+            from = old_id,
+            to = new,
+            "re-embedding complete; model swapped"
+        );
+        Ok(())
     }
 
     /// The best `k` chunks of `namespace` for `query` by BM25 alone, as (chunk rowid, score),

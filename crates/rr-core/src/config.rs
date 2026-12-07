@@ -42,6 +42,9 @@ pub struct VectorStorage {
     pub hnsw_oversample: usize,
     /// Save the HNSW index after this many unsaved additions (and on close).
     pub hnsw_save_every: usize,
+    /// After `models.embedder` changes, the most chunks one `run_jobs` call re-embeds with the
+    /// new model while search keeps using the old one (0: no limit).
+    pub reembed_budget: usize,
 }
 
 impl Default for VectorStorage {
@@ -52,6 +55,7 @@ impl Default for VectorStorage {
             exact_share: 0.5,
             hnsw_oversample: 8,
             hnsw_save_every: 10_000,
+            reembed_budget: 4096,
         }
     }
 }

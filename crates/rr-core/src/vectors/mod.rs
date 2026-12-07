@@ -69,6 +69,16 @@ pub fn chunker_tag(chunker: &str) -> u64 {
     u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
+/// The highest chunk rowid in the store (0 when there are no chunks): a model whose vectors'
+/// mark reached it has embedded every chunk.
+pub fn chunk_high_water(conn: &Connection) -> Result<i64> {
+    Ok(
+        conn.query_row("SELECT coalesce(max(rowid), 0) FROM chunk", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
 /// The `index_state` name of a model's vectors.
 pub fn state_name(model_id: i64) -> String {
     format!("vector:{model_id}")
@@ -274,6 +284,16 @@ impl Vectors {
     /// Embeds every chunk above the high-water mark with `enc`, in batches; returns how many
     /// chunks were embedded. Safe to interrupt at any point.
     pub fn catch_up(&mut self, conn: &Connection, enc: &dyn Encoder) -> Result<usize> {
+        self.catch_up_budget(conn, enc, 0)
+    }
+
+    /// Like [`Vectors::catch_up`], embedding at most `budget` chunks (0: no limit).
+    pub fn catch_up_budget(
+        &mut self,
+        conn: &Connection,
+        enc: &dyn Encoder,
+        budget: usize,
+    ) -> Result<usize> {
         if enc.dim() != self.file.dim() {
             return Err(Error::Corrupt(format!(
                 "encoder has {} dimensions, the vectors of model {} have {}",
@@ -284,13 +304,20 @@ impl Vectors {
         }
         let mut done = 0;
         loop {
+            let limit = match budget {
+                0 => BATCH,
+                b => BATCH.min(b - done),
+            };
+            if limit == 0 {
+                return Ok(done);
+            }
             let hw = high_water(conn, self.model_id)?;
             let rows: Vec<(i64, i64, i64, i64, String)> = conn
                 .prepare_cached(
                     "SELECT rowid, source_id, start, \"end\", chunker FROM chunk
                      WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
                 )?
-                .query_map(params![hw, BATCH as i64], |r| {
+                .query_map(params![hw, limit as i64], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
