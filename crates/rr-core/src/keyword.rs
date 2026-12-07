@@ -282,9 +282,12 @@ pub fn search_with(
         ..
     } = table;
     acc.resize(doc_rows.len(), 0.0);
-    // A search that failed part-way left its scores behind.
+    // A search that failed part-way left its scores behind. Rows past a table that shrank
+    // (a delete) were cut off by the resize and are zero again.
     for &d in touched.iter() {
-        acc[d as usize] = 0.0;
+        if let Some(a) = acc.get_mut(d as usize) {
+            *a = 0.0;
+        }
     }
     touched.clear();
     for t in &terms {
