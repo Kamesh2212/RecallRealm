@@ -46,6 +46,9 @@ const FILTER_EXPANSION: usize = 8192;
 /// Chunks embedded per batch (one inference batch set, one file write, one transaction).
 pub const BATCH: usize = 64;
 
+/// The first batch embedded under a deadline, before the model's speed is known.
+pub const PROBE: usize = 8;
+
 /// Turns chunk texts into unit vectors. Implemented by the ONNX [`Embedder`]; tests use fakes.
 pub trait Encoder {
     /// Output dimension.
@@ -145,6 +148,8 @@ pub struct Vectors {
     cfg: VectorStorage,
     /// Rows the HNSW index has absorbed by catch-up since this was opened.
     index_added: usize,
+    /// Seconds per chunk of the last batch embedded under a deadline: sizes the next one.
+    chunk_secs: Option<f64>,
 }
 
 /// How a search was answered.
@@ -206,6 +211,7 @@ impl Vectors {
             hnsw: Hnsw::open(conn, dir, model_id, dim)?,
             cfg: cfg.clone(),
             index_added: 0,
+            chunk_secs: None,
         };
         if sqlite_copy {
             ensure_table(conn)?;
@@ -288,8 +294,11 @@ impl Vectors {
     }
 
     /// Like [`Vectors::catch_up`], embedding at most `budget` chunks (0: no limit) and stopping
-    /// after the batch that ends at or past `deadline`. Batches are whole, so at least one runs
-    /// when there is work, and the mark always sits at a batch boundary.
+    /// after the batch that ends at or past `deadline`. Under a deadline, batches are sized from
+    /// the measured time per chunk to fit the time left (a probe of [`PROBE`] chunks first, then
+    /// 1 to [`BATCH`]), so a slow model overruns the deadline by at most about one chunk's time
+    /// rather than a whole batch's. Each batch moves the mark as usual; at least one batch runs
+    /// when there is work.
     pub fn catch_up_budget(
         &mut self,
         conn: &Connection,
@@ -307,9 +316,19 @@ impl Vectors {
         }
         let mut done = 0;
         loop {
+            let fit = match (deadline, self.chunk_secs) {
+                (None, _) => BATCH,
+                (Some(_), None) => PROBE,
+                (Some(d), Some(per)) => {
+                    let left = d
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_secs_f64();
+                    ((left / per.max(1e-6)) as usize).clamp(1, BATCH)
+                }
+            };
             let limit = match budget {
-                0 => BATCH,
-                b => BATCH.min(b - done),
+                0 => fit,
+                b => fit.min(b - done),
             };
             if limit == 0 {
                 return Ok(done);
@@ -340,7 +359,11 @@ impl Vectors {
                 })
                 .collect::<Result<_>>()?;
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let started = std::time::Instant::now();
             let vecs = enc.encode(&refs)?;
+            if deadline.is_some() {
+                self.chunk_secs = Some(started.elapsed().as_secs_f64() / rows.len() as f64);
+            }
             if vecs.len() != rows.len() {
                 return Err(Error::Corrupt(format!(
                     "encoder returned {} vectors for {} texts",

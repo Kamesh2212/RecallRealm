@@ -1027,11 +1027,11 @@ fn swap_time_at_12k_chunks() {
     eprintln!("swap + gc at {n} chunks (384 -> 768, one chunk embedded first): {ms:.1} ms");
 }
 
-/// Encodes like [`Fake::b`], sleeping `per_batch` on every call (one call per batch), and
-/// records how long each call really took.
+/// Encodes like [`Fake::b`], sleeping `per_chunk` for every text, and records how long each
+/// call (one batch) really took.
 struct Slow {
     inner: Fake,
-    per_batch: std::time::Duration,
+    per_chunk: std::time::Duration,
     took: std::cell::RefCell<Vec<std::time::Duration>>,
 }
 
@@ -1041,28 +1041,31 @@ impl Encoder for Slow {
     }
     fn encode(&self, texts: &[&str]) -> rr_core::Result<Vec<Vec<f32>>> {
         let t = std::time::Instant::now();
-        std::thread::sleep(self.per_batch);
+        std::thread::sleep(self.per_chunk * texts.len() as u32);
         let out = self.inner.encode(texts);
         self.took.borrow_mut().push(t.elapsed());
         out
     }
 }
 
-#[test]
-fn the_build_step_is_bounded_by_time() {
+/// Builds `n` chunks with an encoder taking `per_chunk` each under a 200 ms budget. Every call
+/// that does not finish the build lasts at least the budget and overruns it by at most its last
+/// batch (as measured: CI timers overshoot sleeps) plus a little for the rest of `run_jobs`; the
+/// last batch is sized to the time left, so it stays short even for a slow model. Returns the
+/// number of calls.
+fn bounded_build(n: usize, per_chunk: std::time::Duration) -> usize {
     let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let total = {
-        // About 47 batches: unbounded, one call would take 1.9 s or more.
-        let eng = changed_store(dir.path(), models.path(), 3000);
+        let eng = changed_store(dir.path(), models.path(), n);
         building(&eng).unwrap().total
     };
+    let budget = std::time::Duration::from_millis(200);
     let mut c = config(models.path(), "bge-base");
-    c.vectors.reembed_budget_ms = 200;
+    c.vectors.reembed_budget_ms = budget.as_millis() as u64;
     let mut eng = Engine::open(dir.path(), c).unwrap();
-    let per_batch = std::time::Duration::from_millis(40);
     let slow = Slow {
         inner: Fake::b(),
-        per_batch,
+        per_chunk,
         took: Default::default(),
     };
     let a = Fake::a();
@@ -1074,30 +1077,46 @@ fn the_build_step_is_bounded_by_time() {
         let took = t.elapsed();
         calls += 1;
         let done = building(&eng).map_or(total, |q| q.done);
-        let batches = (done - prev).div_ceil(vectors::BATCH);
+        assert!(done > prev, "call {calls} made no progress");
         prev = done;
-        // Whole batches until the budget ran out, then stop after the batch that crossed it: the
-        // call lasts at least the budget and overruns it by at most that last batch (as measured:
-        // CI timers overshoot sleeps), plus a little for the rest of `run_jobs`.
-        let budget = std::time::Duration::from_millis(200);
         let last_batch = slow.took.borrow().last().copied().unwrap_or_default();
-        assert!(batches >= 1, "call {calls} made no progress");
         assert!(
             done == total || took >= budget,
             "call {calls} stopped early: {took:?}"
         );
         assert!(
             took < budget + last_batch + std::time::Duration::from_millis(250),
-            "call {calls} overran: {took:?} for {batches} batches, last {last_batch:?}"
+            "call {calls} overran: {took:?}, last batch {last_batch:?}"
         );
-        // The mark always sits on a batch boundary (or at the end).
+        // Once the model's speed is known, no batch is much longer than the budget (whole batches
+        // of 64 would be 1.6 s for the slow model).
         assert!(
-            done == total || done.is_multiple_of(vectors::BATCH),
-            "done {done}"
+            calls == 1
+                || last_batch < budget + 2 * per_chunk + std::time::Duration::from_millis(150),
+            "call {calls}: batch of {last_batch:?}"
         );
-        assert!(calls < 50);
+        // The mark and the file agree after every call.
+        if done < total {
+            assert_eq!(eng.building_vectors().unwrap().file().len(), done);
+        }
+        assert!(calls < 200);
     }
-    assert!(calls >= 3, "the build took {calls} calls");
     assert_eq!(eng.vectors().unwrap().file().len(), total);
     assert_eq!(slow.inner.encoded.get(), total);
+    calls
+}
+
+#[test]
+fn the_build_step_is_bounded_by_time() {
+    // A fast model: about 2.5 batches per budget; unbounded, one call would take 6 s.
+    let calls = bounded_build(3000, std::time::Duration::from_millis(2));
+    assert!(calls >= 3, "the build took {calls} calls");
+}
+
+#[test]
+fn a_slow_model_is_bounded_by_time_too() {
+    // A model so slow that one full batch (64 × 25 ms = 1.6 s) is 8 budgets: batches shrink to
+    // fit, so a call still overruns by about one chunk, not one batch.
+    let calls = bounded_build(150, std::time::Duration::from_millis(25));
+    assert!(calls >= 5, "the build took {calls} calls");
 }
