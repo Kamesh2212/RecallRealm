@@ -9,6 +9,7 @@
 mod catalogue;
 mod embedder;
 mod fetch;
+mod lazy;
 
 use std::path::PathBuf;
 
