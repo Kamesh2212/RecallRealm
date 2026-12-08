@@ -647,7 +647,13 @@ impl Engine {
         }
         let r = &self.config.retrieval;
         let n = r.chunk_candidates;
-        // Held for the whole search. Lock order: chunk_meta, then a vector slot or keyword_docs.
+        // Encoded before the lock, so the embedder never runs while the filter table is held.
+        let query_vec = if self.models.is_some() && r.w_vector != 0.0 {
+            Some(encode(query)?)
+        } else {
+            None
+        };
+        // Held for both lists. Lock order: chunk_meta, then a vector slot or keyword_docs.
         let mut guard = self
             .chunk_meta
             .lock()
@@ -659,8 +665,7 @@ impl Engine {
         };
         let accept = |rowid: i64| meta.accepts(rowid, ns_id, filter);
         // Lists run one after the other; parallel lists and time budgets are #29.
-        let vec_hits: Vec<(i64, f64)> = if self.models.is_some() && r.w_vector != 0.0 {
-            let q = encode(query)?;
+        let vec_hits: Vec<(i64, f64)> = if let Some(q) = query_vec {
             let count = meta.count(ns_id, filter);
             self.vector_search_in(&q, n, Some((&accept, count)))?
                 .into_iter()
