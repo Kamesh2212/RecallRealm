@@ -143,6 +143,12 @@ impl PyEngine {
             .map(|hits| hits.into_iter().map(|h| h.source).collect())
     }
 
+    /// Runs one round of pending background jobs (indexing, embedding, unindexing) and returns
+    /// how many were done. Call until it returns 0 to finish indexing what was ingested.
+    fn run_jobs(&self) -> PyResult<usize> {
+        self.with(|e| e.run_jobs()).map(|stats| stats.done)
+    }
+
     /// Deletes a source and everything derived from it. Returns whether it existed.
     fn delete(&self, namespace: &str, source: &str) -> PyResult<bool> {
         self.with(|e| e.delete(namespace, source))

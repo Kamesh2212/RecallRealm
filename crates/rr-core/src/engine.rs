@@ -6,6 +6,7 @@
 //! embedded or daemon, fails with [`Error::StoreLocked`] instead of writing next to the first.
 //! The operating system releases the lock if the process dies.
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -19,6 +20,7 @@ use crate::id::Namespace;
 use crate::models::{self, Embedder, EmbedderOptions};
 use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
 use crate::redact;
+use crate::retrieval;
 use crate::store::Store;
 use crate::store::delete;
 use crate::store::ingest::JOB_UNINDEX;
@@ -483,7 +485,10 @@ impl Engine {
     /// Searches `namespace` for `query`, best first, at most `k` hits. `query_time` is the
     /// time the question is asked, for relative dates ("last week").
     ///
-    /// Stub until retrieval lands (#23): returns no hits.
+    /// The default path (#23, ADR-0006): the best `retrieval.chunk_candidates` chunks by vector
+    /// and by BM25, each list aggregated to sources and cut to `max(pool, k)`, then fused with
+    /// weighted RRF. The vector list is skipped without an embedder or when `w_vector` is 0, the
+    /// BM25 list when `w_bm25` is 0.
     pub fn search(
         &self,
         namespace: &str,
@@ -491,9 +496,116 @@ impl Engine {
         k: usize,
         query_time: &str,
     ) -> Result<Vec<Hit>> {
+        self.search_by(namespace, query, k, query_time, |q, n| {
+            self.vector_search(q, n)
+        })
+    }
+
+    /// Like [`Engine::search`], with query vectors from `encoder` instead of the active model.
+    /// For tests and tools that bring their own encoder (as [`Engine::run_jobs_with`] does).
+    pub fn search_with(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+        encoder: &dyn Encoder,
+    ) -> Result<Vec<Hit>> {
+        self.search_by(namespace, query, k, query_time, |q, n| {
+            let v = encoder.encode(&[q])?.pop().expect("one input");
+            self.vector_search_vec(&v, n)
+        })
+    }
+
+    fn search_by(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+        vector_search: impl FnOnce(&str, usize) -> Result<Vec<vectors::Hit>>,
+    ) -> Result<Vec<Hit>> {
         Namespace::new(namespace)?;
-        let _ = (query, k, query_time);
-        Ok(Vec::new())
+        // Time filters are #24.
+        let _ = query_time;
+        if query.trim().is_empty() || k == 0 {
+            return Ok(Vec::new());
+        }
+        let r = &self.config.retrieval;
+        let n = r.chunk_candidates;
+        // Lists run one after the other; parallel lists and time budgets are #29.
+        let vec_hits: Vec<(i64, f64)> = if self.models.is_some() && r.w_vector != 0.0 {
+            vector_search(query, n)?
+                .into_iter()
+                .map(|h| (h.rowid, f64::from(h.score)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bm25_hits = if r.w_bm25 != 0.0 {
+            self.keyword_search(namespace, query, n)?
+        } else {
+            Vec::new()
+        };
+        if vec_hits.is_empty() && bm25_hits.is_empty() {
+            return Ok(Vec::new());
+        }
+        // #24: the namespace (and deletion) filter belongs inside the vector search; here it is
+        // applied after the top-n, so other namespaces' chunks can crowd this one out.
+        let rowids: Vec<i64> = vec_hits
+            .iter()
+            .chain(&bm25_hits)
+            .map(|&(rowid, _)| rowid)
+            .collect();
+        let source_of = self.sources_of(namespace, &rowids)?;
+        let cut = r.pool.max(k);
+        let ranked = |hits: &[(i64, f64)]| -> Vec<String> {
+            retrieval::aggregate(hits, &source_of, r.aggregation)
+                .into_iter()
+                .take(cut)
+                .map(|(source, _)| source)
+                .collect()
+        };
+        let lists = [
+            (r.w_vector, ranked(&vec_hits)),
+            (r.w_bm25, ranked(&bm25_hits)),
+        ];
+        Ok(retrieval::fuse(&lists, r.rrf_k)
+            .into_iter()
+            .take(k)
+            .map(|(source, score)| Hit { source, score })
+            .collect())
+    }
+
+    /// The source identity of each chunk in `rowids` that still exists in `namespace` and
+    /// belongs to its source's latest version. A rewrite keeps the old version's chunks (and
+    /// their index entries), and an append deletes the chunks it replaces, so both are left out,
+    /// as are deleted sources and other namespaces.
+    fn sources_of(&self, namespace: &str, rowids: &[i64]) -> Result<HashMap<i64, String>> {
+        // Under SQLite's default limit of 999 bound parameters, with one for the namespace.
+        const BATCH: usize = 900;
+        let mut out = HashMap::with_capacity(rowids.len());
+        let conn = self.store.conn();
+        for batch in rowids.chunks(BATCH) {
+            let marks = vec!["?"; batch.len()].join(",");
+            let sql = format!(
+                "SELECT c.rowid, s.identity FROM chunk c JOIN source s ON s.id = c.source_id \
+                 WHERE s.namespace = ?1 AND c.rowid IN ({marks}) \
+                 AND s.version = (SELECT max(v.version) FROM source v \
+                                  WHERE v.namespace = ?1 AND v.identity = s.identity)"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let params = std::iter::once(rusqlite::types::Value::from(namespace.to_string()))
+                .chain(batch.iter().map(|&r| rusqlite::types::Value::from(r)));
+            let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (rowid, identity) = row?;
+                out.insert(rowid, identity);
+            }
+        }
+        Ok(out)
     }
 
     /// Deletes a source and everything derived from it: every version, its text, spans, chunks,

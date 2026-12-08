@@ -19,4 +19,8 @@ def make_system(name: str) -> MemorySystem:
         from rrbench.systems.mempalace_sys import MemPalaceSystem
 
         return MemPalaceSystem(name)
+    if name.startswith("recallrealm:"):
+        from rrbench.systems.recallrealm_sys import RecallRealmSystem
+
+        return RecallRealmSystem(name[len("recallrealm:") :])
     raise SystemExit(f"unknown system: {name}")
