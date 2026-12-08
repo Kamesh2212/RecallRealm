@@ -133,7 +133,8 @@ impl PyEngine {
     /// Source ids of the best `k` results, best first. Optional time windows, unix ms, half-open
     /// `[from, to)`: `recorded_*` (when the store learned a chunk) and `event_*` (when it
     /// happened; a chunk with no event time is left out once an event bound is given).
-    #[pyo3(signature = (namespace, query, k, query_time="", recorded_from=None, recorded_to=None, event_from=None, event_to=None))]
+    /// `profile`: `"quality"` or `"fast"` (skips the reranker); `None` uses `retrieval.profile`.
+    #[pyo3(signature = (namespace, query, k, query_time="", recorded_from=None, recorded_to=None, event_from=None, event_to=None, profile=None))]
     #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
@@ -145,7 +146,18 @@ impl PyEngine {
         recorded_to: Option<i64>,
         event_from: Option<i64>,
         event_to: Option<i64>,
+        profile: Option<&str>,
     ) -> PyResult<Vec<String>> {
+        let profile = match profile {
+            None => None,
+            Some("quality") => Some(rr_core::Profile::Quality),
+            Some("fast") => Some(rr_core::Profile::Fast),
+            Some(other) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "profile must be \"quality\" or \"fast\", not {other:?}"
+                )));
+            }
+        };
         let filter = rr_core::SearchFilter {
             recorded: rr_core::TimeRange {
                 from: recorded_from,
@@ -156,7 +168,8 @@ impl PyEngine {
                 to: event_to,
             },
         };
-        self.with(|e| e.search_filtered(namespace, query, k, query_time, &filter))
+        let opts = rr_core::SearchOptions { filter, profile };
+        self.with(|e| e.search_opts(namespace, query, k, query_time, &opts))
             .map(|hits| hits.into_iter().map(|h| h.source).collect())
     }
 

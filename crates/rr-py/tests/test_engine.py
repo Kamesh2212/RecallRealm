@@ -11,7 +11,9 @@ NO_MODEL = {"models": {"embedder": None}}
 
 
 def test_open_ingest_search(tmp_path):
-    with recallrealm.Engine(str(tmp_path), {"retrieval": {"w_bm25": 0.5}, **NO_MODEL}) as e:
+    with recallrealm.Engine(
+        str(tmp_path), {"retrieval": {"w_bm25": 0.5}, **NO_MODEL}
+    ) as e:
         assert (
             e.ingest(
                 "personal",
@@ -79,12 +81,18 @@ def test_search_time_windows(tmp_path):
         assert e.search("p", text, 5, event_to=jan4) == ["jan3"]
         assert e.search("p", text, 5, "", event_from=jan4) == ["jan5"]
         assert e.search("p", text, 5, recorded_to=0) == []
-        assert sorted(e.search("p", text, 5, recorded_from=0)) == ["jan3", "jan5", "undated"]
+        assert sorted(e.search("p", text, 5, recorded_from=0)) == [
+            "jan3",
+            "jan5",
+            "undated",
+        ]
 
 
 def test_second_open_fails_clearly(tmp_path):
     first = recallrealm.Engine(str(tmp_path))
-    with pytest.raises(recallrealm.StoreLocked, match="in use by another RecallRealm engine"):
+    with pytest.raises(
+        recallrealm.StoreLocked, match="in use by another RecallRealm engine"
+    ):
         recallrealm.Engine(str(tmp_path))
     first.close()
     recallrealm.Engine(str(tmp_path)).close()
@@ -98,3 +106,42 @@ def test_bad_input_raises_value_error(tmp_path):
             e.ingest("personal", [{"text": "no id"}])
     with pytest.raises(ValueError, match="unknown field"):
         recallrealm.Engine(str(tmp_path / "x"), {"retrieval": {"typo": 1}})
+
+
+def test_search_profile_fast_equals_no_reranker(tmp_path):
+    docs = [
+        {"id": i, "text": t, "parts": [t], "speakers": ["user"]}
+        for i, t in [
+            ("lisbon", "I moved to Lisbon last spring."),
+            ("garden", "The tomatoes in the garden are ripe."),
+            ("move", "We move the sofa to the garden in spring."),
+        ]
+    ]
+    q = "when did I move to Lisbon in spring?"
+    with recallrealm.Engine(str(tmp_path / "plain"), NO_MODEL) as e:
+        e.ingest("p", docs)
+        while e.run_jobs() > 0:
+            pass
+        plain = e.search("p", q, 5)
+    # A reranker that is not installed and may not be fetched: `fast` never touches it.
+    reranked = {
+        "models": {
+            "embedder": None,
+            "reranker": "ms-minilm",
+            "download": False,
+            "dir": str(tmp_path / "models"),
+        },
+    }
+    with recallrealm.Engine(str(tmp_path / "rr"), reranked) as e:
+        e.ingest("p", docs)
+        while e.run_jobs() > 0:
+            pass
+        assert len(plain) == 3
+        assert e.search("p", q, 5, profile="fast") == plain
+        with pytest.raises(Exception, match="ms-minilm"):
+            e.search("p", q, 5, profile="quality")
+        with pytest.raises(ValueError, match="profile"):
+            e.search("p", q, 5, profile="turbo")
+    fast_cfg = {**reranked, "retrieval": {"profile": "fast"}}
+    with recallrealm.Engine(str(tmp_path / "rr"), fast_cfg) as e:
+        assert e.search("p", q, 5) == plain

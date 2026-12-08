@@ -27,7 +27,18 @@ def test_parse_spec_none_embedder_and_empty():
     assert parse_spec("") == {}
 
 
-@pytest.mark.parametrize("spec", ["agg=mean", "typo=1"])
+def test_parse_spec_reranker_keys():
+    assert parse_spec("rerank=ms-minilm,depth=30,profile=fast") == {
+        "models": {"reranker": "ms-minilm"},
+        "retrieval": {"rerank_depth": 30, "profile": "fast"},
+    }
+    assert parse_spec("rerank=none,profile=quality") == {
+        "models": {"reranker": None},
+        "retrieval": {"profile": "quality"},
+    }
+
+
+@pytest.mark.parametrize("spec", ["agg=mean", "typo=1", "profile=turbo"])
 def test_parse_spec_rejects_bad_options(spec):
     with pytest.raises(SystemExit):
         parse_spec(spec)
