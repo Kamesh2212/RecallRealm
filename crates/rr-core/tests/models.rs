@@ -498,8 +498,15 @@ fn idle_ram_with_models_loaded_and_unloaded() {
 // --- Real rerankers (#25). Fetched once into the user's models directory (`RR_MODELS_DIR`). ---
 
 fn reranker(name: &str, idle: Option<Duration>) -> models::Reranker {
+    // Tests run in parallel: install once, under a lock, so two never write the same files.
+    static FETCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let spec = models::reranker_spec(name).unwrap();
+    {
+        let _g = FETCH.lock().unwrap_or_else(|p| p.into_inner());
+        models::ensure(spec, &models::models_dir(None), true).unwrap();
+    }
     models::Reranker::new(
-        models::reranker_spec(name).unwrap(),
+        spec,
         models::EmbedderOptions {
             models_dir: models::models_dir(None),
             allow_download: true,
@@ -523,9 +530,13 @@ fn real_reranker_orders_relevant_first() {
         let s = r.score(query, &passages).unwrap();
         assert_eq!(s.len(), 3, "{name}");
         assert!(s[1] > s[0] && s[1] > s[2], "{name}: {s:?}");
-        // Order-independent: scoring one pair alone gives the same logit.
+        // Scoring one pair alone gives the same logit, up to padding and (int8) dynamic
+        // quantisation, which depends on the batch.
         let one = r.score(query, &passages[1..2]).unwrap();
-        assert!((one[0] - s[1]).abs() < 1e-3, "{name}: {one:?} vs {s:?}");
+        assert!(
+            (one[0] - s[1]).abs() <= 0.02 * s[1].abs().max(1.0),
+            "{name}: {one:?} vs {s:?}"
+        );
         assert!(r.score(query, &[]).unwrap().is_empty());
     }
 }
@@ -536,9 +547,7 @@ fn real_reranker_unloads_after_idle() {
     let rss = || memory_stats::memory_stats().unwrap().physical_mem as f64 / 1048576.0;
     let idle = Duration::from_millis(300);
     let r = reranker("ms-minilm", Some(idle));
-    r.load().unwrap(); // fetch outside the timed part
-    r.unload();
-    let before = rss();
+    let before = rss(); // the helper installed the files; nothing is loaded yet
     let t = Instant::now();
     r.load().unwrap();
     let load_time = t.elapsed();
@@ -551,7 +560,7 @@ fn real_reranker_unloads_after_idle() {
     assert!(!r.is_loaded(), "idle unload did not happen");
     r.score("q", &["p"]).unwrap();
     assert!(r.is_loaded());
-    assert_eq!(r.loads(), 3);
+    assert_eq!(r.loads(), 2);
     eprintln!(
         "ms-minilm: load {load_time:?}, RSS {before:.0} -> {loaded:.0} MiB (+{:.0})",
         loaded - before
