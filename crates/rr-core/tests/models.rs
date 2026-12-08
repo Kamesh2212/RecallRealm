@@ -494,3 +494,66 @@ fn idle_ram_with_models_loaded_and_unloaded() {
         );
     }
 }
+
+// --- Real rerankers (#25). Fetched once into the user's models directory (`RR_MODELS_DIR`). ---
+
+fn reranker(name: &str, idle: Option<Duration>) -> models::Reranker {
+    models::Reranker::new(
+        models::reranker_spec(name).unwrap(),
+        models::EmbedderOptions {
+            models_dir: models::models_dir(None),
+            allow_download: true,
+            threads: 0,
+            idle_unload: idle,
+        },
+    )
+}
+
+#[test]
+#[ignore = "downloads the ms-marco reranker; run with --release"]
+fn real_reranker_orders_relevant_first() {
+    let query = "Where did Caroline move from four years ago?";
+    let passages = [
+        "We need to buy milk, eggs and bread before the weekend.",
+        "Caroline said she moved here from Sweden four years ago.",
+        "The match ended two all after extra time.",
+    ];
+    for name in ["ms-minilm", "ms-minilm-fp32"] {
+        let r = reranker(name, None);
+        let s = r.score(query, &passages).unwrap();
+        assert_eq!(s.len(), 3, "{name}");
+        assert!(s[1] > s[0] && s[1] > s[2], "{name}: {s:?}");
+        // Order-independent: scoring one pair alone gives the same logit.
+        let one = r.score(query, &passages[1..2]).unwrap();
+        assert!((one[0] - s[1]).abs() < 1e-3, "{name}: {one:?} vs {s:?}");
+        assert!(r.score(query, &[]).unwrap().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "downloads the ms-marco reranker; run with --release"]
+fn real_reranker_unloads_after_idle() {
+    let rss = || memory_stats::memory_stats().unwrap().physical_mem as f64 / 1048576.0;
+    let idle = Duration::from_millis(300);
+    let r = reranker("ms-minilm", Some(idle));
+    r.load().unwrap(); // fetch outside the timed part
+    r.unload();
+    let before = rss();
+    let t = Instant::now();
+    r.load().unwrap();
+    let load_time = t.elapsed();
+    let loaded = rss();
+    assert!(r.is_loaded());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while r.is_loaded() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!r.is_loaded(), "idle unload did not happen");
+    r.score("q", &["p"]).unwrap();
+    assert!(r.is_loaded());
+    assert_eq!(r.loads(), 3);
+    eprintln!(
+        "ms-minilm: load {load_time:?}, RSS {before:.0} -> {loaded:.0} MiB (+{:.0})",
+        loaded - before
+    );
+}

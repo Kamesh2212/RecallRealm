@@ -1,4 +1,4 @@
-//! The lazy model core of the embedder (ADR-0008).
+//! The lazy model core shared by the embedder and the reranker (ADR-0008).
 //!
 //! A [`LazyModel`] holds a catalogued model's spec and options and loads its ONNX session and
 //! tokenizer on first use, not when the engine opens. When `idle_unload` is set, a background
@@ -18,7 +18,7 @@ use super::ModelSpec;
 use super::fetch::{ensure, model_err};
 use crate::error::Result;
 
-/// How a lazily loaded model ([`super::Embedder`]) runs.
+/// How a lazily loaded model ([`super::Embedder`] or [`super::Reranker`]) runs.
 #[derive(Debug, Clone)]
 pub struct EmbedderOptions {
     /// Directory models are installed in ([`super::models_dir`]).
