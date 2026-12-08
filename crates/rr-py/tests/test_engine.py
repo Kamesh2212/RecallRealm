@@ -117,7 +117,7 @@ def test_search_profile_fast_equals_no_reranker(tmp_path):
             ("move", "We move the sofa to the garden in spring."),
         ]
     ]
-    q = "when did I move to Lisbon in spring?"
+    q = "when did I move to Lisbon, and are the garden tomatoes ripe?"
     with recallrealm.Engine(str(tmp_path / "plain"), NO_MODEL) as e:
         e.ingest("p", docs)
         while e.run_jobs() > 0:
