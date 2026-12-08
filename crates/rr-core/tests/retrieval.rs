@@ -389,14 +389,17 @@ fn rerank_off_paths_equal_fused() {
         .ingest("personal", &[doc("a", A), doc("b", B), doc("c", C)])
         .unwrap();
     while fb.eng.run_jobs().unwrap().done > 0 {}
-    let plain = fb.eng.search("personal", "the", 10, "").unwrap();
+    let plain = fb
+        .eng
+        .search("personal", "lighthouse budget tomatoes", 10, "")
+        .unwrap();
     let opts = SearchOptions {
         profile: Some(Profile::Quality),
         ..Default::default()
     };
     let with_opts = fb
         .eng
-        .search_opts("personal", "the", 10, "", &opts)
+        .search_opts("personal", "lighthouse budget tomatoes", 10, "", &opts)
         .unwrap();
     assert!(!plain.is_empty());
     assert_eq!(with_opts, plain);
