@@ -235,6 +235,83 @@ fn rewrite_creates_a_linked_version_and_keeps_the_old_one() {
     check(&store);
 }
 
+fn retired(c: &Connection) -> Vec<i64> {
+    let mut st = c
+        .prepare("SELECT chunk FROM chunk_retired ORDER BY seq")
+        .unwrap();
+    st.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn chunk_rows(c: &Connection, source_id: i64) -> Vec<i64> {
+    let mut st = c
+        .prepare("SELECT rowid FROM chunk WHERE source_id = ?1 ORDER BY rowid")
+        .unwrap();
+    st.query_map([source_id], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn ingest_and_delete_log_retired_chunks_and_record_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("memory.db")).unwrap();
+    let c = store.conn();
+    let v1 = put(c, "personal", &source(5));
+    assert!(retired(c).is_empty(), "a new source retires nothing");
+    let unset = count(c, "SELECT count(*) FROM chunk WHERE recorded_at IS NULL");
+    assert_eq!(unset, 0, "every chunk records when it was learned");
+
+    // An append retires exactly the chunks it deletes.
+    let mut gone = Vec::new();
+    for n in 6..=12 {
+        let before = chunk_rows(c, v1.source_id);
+        let grown = put(c, "personal", &source(n));
+        assert_eq!(grown.outcome, Outcome::Appended);
+        let after = chunk_rows(c, v1.source_id);
+        let removed: Vec<i64> = before.iter().copied().filter(|r| !after.contains(r)).collect();
+        assert_eq!(removed.len(), grown.chunks_removed);
+        gone.extend(removed);
+        assert_eq!(retired(c), gone);
+    }
+    assert!(!gone.is_empty(), "some append replaced a chunk");
+    let after = chunk_rows(c, v1.source_id);
+
+    // A rewrite retires every chunk of the previous version, which stays stored.
+    let edited = normalise::normalise(
+        Format::ClaudeCode,
+        "t",
+        jsonl(12, "!").as_bytes(),
+        Options::default(),
+    )
+    .unwrap()
+    .remove(0);
+    let v2 = put(c, "personal", &edited);
+    assert_eq!(v2.outcome, Outcome::NewVersion);
+    let mut want = gone.clone();
+    want.extend(&after);
+    assert_eq!(retired(c), want);
+    assert_eq!(chunk_rows(c, v1.source_id), after, "old version kept as evidence");
+
+    // A delete retires the chunks it removes.
+    let latest = chunk_rows(c, v2.source_id);
+    let identity: String = c
+        .query_row("SELECT identity FROM source WHERE id = ?1", [v2.source_id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let deleted = rr_core::store::delete::delete_source(c, "personal", &identity).unwrap();
+    assert!(deleted.found);
+    let log = retired(c);
+    for r in &latest {
+        assert!(log.contains(r), "deleted chunk {r} not logged");
+    }
+    check(&store);
+}
+
 #[test]
 fn engine_ingests_documents() {
     let dir = tempfile::tempdir().unwrap();

@@ -62,6 +62,8 @@ pub fn delete_source(conn: &Connection, namespace: &str, identity: &str) -> Resu
             // At-least-once handlers tolerate a missing target, but a job nobody needs is noise.
             tx.execute("DELETE FROM job WHERE target_id = ?1", [rowid])?;
         }
+        // Rows of an older version were retired by its rewrite; logging them again is harmless.
+        super::ingest::retire(&tx, rows.iter().copied())?;
         chunks.extend(rows);
     }
     if found {
