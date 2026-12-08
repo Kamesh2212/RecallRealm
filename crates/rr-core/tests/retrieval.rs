@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use rr_core::vectors::Encoder;
-use rr_core::{Config, Document, Engine, Hit, SearchFilter};
+use rr_core::{Config, Document, Engine, Hit, Profile, SearchFilter, SearchOptions};
 
 const DIM: usize = 384;
 
@@ -244,4 +244,286 @@ fn k_and_pool_cut() {
     // pool < k: each list is still cut to k sources, not pool.
     assert_eq!(search(&f.eng, "personal", A, 3).len(), 3);
     assert!(search(&f.eng, "personal", A, 0).is_empty());
+}
+
+// --- Reranking (#25), with fake pair scorers instead of the cross-encoder. ---
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use rr_core::models::PairScorer;
+
+/// Scores a passage 1.0 if it contains `favourite`, else 0.0, and records every call.
+struct Prefers {
+    favourite: String,
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl Prefers {
+    fn new(favourite: &str) -> Self {
+        Self {
+            favourite: favourite.into(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl PairScorer for Prefers {
+    fn score(&self, _query: &str, passages: &[&str]) -> rr_core::Result<Vec<f32>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(passages.iter().map(|p| (*p).to_owned()).collect());
+        Ok(passages
+            .iter()
+            .map(|p| {
+                if p.contains(&self.favourite) {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect())
+    }
+}
+
+/// Twelve one-chunk sources that all match the query "memo" by BM25 and by vector.
+fn memo_docs(edit: impl FnOnce(&mut Config)) -> (Fixture, HashMap<String, String>) {
+    let mut f = open_with(edit);
+    let texts: HashMap<String, String> = (0..12)
+        .map(|i| {
+            (
+                format!("m{i}"),
+                format!("memo {i} about item{i} and topic{}", i * 7),
+            )
+        })
+        .collect();
+    let docs: Vec<Document> = (0..12)
+        .map(|i| {
+            let id = format!("m{i}");
+            doc(&id, &texts[&id])
+        })
+        .collect();
+    f.eng.ingest("personal", &docs).unwrap();
+    drain(&mut f.eng);
+    (f, texts)
+}
+
+fn reranked(eng: &Engine, k: usize, scorer: &dyn PairScorer, profile: Option<Profile>) -> Vec<Hit> {
+    let opts = SearchOptions {
+        profile,
+        ..Default::default()
+    };
+    eng.search_with_scorer("personal", "memo", k, "", &Fake, scorer, &opts)
+        .unwrap()
+}
+
+#[test]
+fn rerank_reorders_head_and_keeps_tail() {
+    for depth in [3, 10] {
+        let (f, texts) = memo_docs(|c| c.retrieval.rerank_depth = depth);
+        let base = search(&f.eng, "personal", "memo", 12);
+        assert_eq!(base.len(), 12);
+        assert!(base.iter().all(|h| h.rerank.is_none()));
+        // The source fused at rank 5 (0-based) contains its own marker; the scorer prefers it.
+        let fav = &base[5].source;
+        let scorer = Prefers::new(&texts[fav]);
+        let hits = reranked(&f.eng, 12, &scorer, None);
+        let mut want: Vec<&str> = ids(&base);
+        if depth > 5 {
+            let s = want.remove(5);
+            want.insert(0, s);
+        }
+        assert_eq!(ids(&hits), want, "depth {depth}");
+        for (i, h) in hits.iter().enumerate() {
+            assert_eq!(h.rerank.is_some(), i < depth, "depth {depth} rank {i}");
+            // `score` stays the fused score.
+            let fused = base.iter().find(|b| b.source == h.source).unwrap();
+            assert_eq!(h.score, fused.score);
+        }
+        if depth > 5 {
+            assert_eq!(hits[0].rerank, Some(1.0));
+            // A source fused below k but inside the depth enters the top k.
+            let top3 = reranked(&f.eng, 3, &scorer, None);
+            assert_eq!(ids(&top3), vec![fav.as_str(), want[1], want[2]]);
+        } else {
+            assert_eq!(hits[0].rerank, Some(0.0));
+        }
+        // The scorer saw exactly the head, in fused order.
+        let calls = scorer.calls.lock().unwrap();
+        assert_eq!(calls[0].len(), depth);
+        for (p, h) in calls[0].iter().zip(&base) {
+            assert!(p.contains(&texts[&h.source]), "{p:?} is not {}", h.source);
+        }
+    }
+}
+
+#[test]
+fn rerank_off_paths_equal_fused() {
+    let (f, texts) = memo_docs(|c| c.retrieval.rerank_depth = 10);
+    let base = search(&f.eng, "personal", "memo", 12);
+    let scorer = Prefers::new(&texts[&base[5].source]);
+    // Per-query `fast` beats the configured `quality`.
+    assert_eq!(reranked(&f.eng, 12, &scorer, Some(Profile::Fast)), base);
+    assert_ne!(reranked(&f.eng, 12, &scorer, Some(Profile::Quality)), base);
+
+    // Depth 0.
+    let (f0, _) = memo_docs(|c| c.retrieval.rerank_depth = 0);
+    assert_eq!(reranked(&f0.eng, 12, &scorer, None), base);
+
+    // Configured `fast`; a per-query `quality` turns reranking back on.
+    let (ff, _) = memo_docs(|c| {
+        c.retrieval.rerank_depth = 10;
+        c.retrieval.profile = Profile::Fast;
+    });
+    assert_eq!(reranked(&ff.eng, 12, &scorer, None), base);
+    assert_ne!(reranked(&ff.eng, 12, &scorer, Some(Profile::Quality)), base);
+    assert!(
+        scorer.calls.lock().unwrap().len() == 2,
+        "only the two quality searches scored"
+    );
+
+    // No reranker configured: `search_opts` with `quality` is plain fused search.
+    let mut fb = open_with(|c| c.models.embedder = None);
+    fb.eng
+        .ingest("personal", &[doc("a", A), doc("b", B), doc("c", C)])
+        .unwrap();
+    while fb.eng.run_jobs().unwrap().done > 0 {}
+    let plain = fb.eng.search("personal", "the", 10, "").unwrap();
+    let opts = SearchOptions {
+        profile: Some(Profile::Quality),
+        ..Default::default()
+    };
+    let with_opts = fb
+        .eng
+        .search_opts("personal", "the", 10, "", &opts)
+        .unwrap();
+    assert!(!plain.is_empty());
+    assert_eq!(with_opts, plain);
+    assert!(with_opts.iter().all(|h| h.rerank.is_none()));
+}
+
+#[test]
+fn rerank_ties_keep_fused_order() {
+    let (f, _) = memo_docs(|c| c.retrieval.rerank_depth = 10);
+    let base = search(&f.eng, "personal", "memo", 12);
+    let scorer = Prefers::new("no passage contains this");
+    let hits = reranked(&f.eng, 12, &scorer, None);
+    assert_eq!(ids(&hits), ids(&base));
+    assert!(hits[..10].iter().all(|h| h.rerank == Some(0.0)));
+    assert!(hits[10..].iter().all(|h| h.rerank.is_none()));
+}
+
+/// The text of every chunk in `rowids`, and the source it belongs to, read from the store.
+fn chunk_rows(eng: &Engine, rowids: &[i64]) -> HashMap<i64, (String, String)> {
+    let conn = eng.store().conn();
+    rowids
+        .iter()
+        .map(|&rowid| {
+            let (sid, identity, start, end): (i64, String, i64, i64) = conn
+                .query_row(
+                    "SELECT c.source_id, s.identity, c.start, c.\"end\" FROM chunk c \
+                     JOIN source s ON s.id = c.source_id WHERE c.rowid = ?1",
+                    [rowid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            let text = rr_core::store::text::read_range(
+                conn,
+                sid,
+                start as usize,
+                end as usize,
+                &rr_core::codec::Dictionary::None,
+            )
+            .unwrap();
+            (rowid, (identity, text))
+        })
+        .collect()
+}
+
+#[test]
+fn rerank_passage_is_best_vector_chunk_else_bm25() {
+    // Several short turns per source, one chunk each: a source has several candidate chunks.
+    let turns = |id: &str, parts: &[&str]| Document {
+        id: id.into(),
+        text: parts.join("\n"),
+        time: String::new(),
+        parts: parts.iter().map(|p| (*p).to_owned()).collect(),
+        speakers: vec!["user".into(); parts.len()],
+    };
+    let docs = [
+        turns(
+            "a",
+            &[
+                "the lighthouse keeper painted the old boat",
+                "crimson lighthouse crimson lighthouse",
+                "nothing relevant in this turn at all",
+            ],
+        ),
+        turns(
+            "b",
+            &[
+                "budget meeting moved to thursday",
+                "a crimson scarf for the lighthouse trip",
+            ],
+        ),
+        turns(
+            "c",
+            &[
+                "she planted tomatoes in the back garden",
+                "the crimson tomatoes were ripe",
+            ],
+        ),
+    ];
+    let query = "crimson lighthouse";
+    for w_vector in [1.0, 0.0] {
+        let mut f = open_with(|c| {
+            c.chunking.max_chars = 50;
+            c.retrieval.rerank_depth = 10;
+            c.retrieval.w_vector = w_vector;
+        });
+        f.eng.ingest("personal", &docs).unwrap();
+        drain(&mut f.eng);
+        let (vec, bm25) = f
+            .eng
+            .candidate_lists_with("personal", query, &SearchFilter::default(), &Fake)
+            .unwrap();
+        assert_eq!(vec.is_empty(), w_vector == 0.0);
+        let all: Vec<i64> = vec.iter().chain(&bm25).map(|&(r, _)| r).collect();
+        let rows = chunk_rows(&f.eng, &all);
+        if w_vector != 0.0 {
+            // Every chunk is a vector candidate; each turn is its own chunk.
+            assert_eq!(rows.len(), 7, "turns are separate chunks: {rows:?}");
+        }
+        // The oracle: the first chunk of each source in the vector list, then in the BM25 list.
+        let mut want: HashMap<&str, &str> = HashMap::new();
+        for r in &all {
+            let (src, text) = &rows[r];
+            want.entry(src.as_str()).or_insert(text.as_str());
+        }
+        let base = f
+            .eng
+            .search_with("personal", query, 10, "", &SearchFilter::default(), &Fake)
+            .unwrap();
+        let scorer = Prefers::new("unused");
+        let opts = SearchOptions::default();
+        f.eng
+            .search_with_scorer("personal", query, 10, "", &Fake, &scorer, &opts)
+            .unwrap();
+        let calls = scorer.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), base.len());
+        for (passage, h) in calls[0].iter().zip(&base) {
+            assert_eq!(passage, want[h.source.as_str()], "source {}", h.source);
+        }
+        if w_vector == 0.0 {
+            // BM25 alone: a's passage is its keyword-dense turn, not its first.
+            let a = base.iter().position(|h| h.source == "a").unwrap();
+            assert!(
+                calls[0][a].contains("crimson lighthouse crimson"),
+                "{:?}",
+                calls[0][a]
+            );
+        }
+    }
 }

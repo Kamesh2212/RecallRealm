@@ -160,6 +160,17 @@ pub enum Aggregation {
     Top2,
 }
 
+/// How much work a search does (ADR-0006 §3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    /// Fused lists, then the cross-encoder reranker over the head (when one is configured).
+    #[default]
+    Quality,
+    /// Fused lists only: the reranker is skipped.
+    Fast,
+}
+
 /// Retrieval settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -176,8 +187,11 @@ pub struct Retrieval {
     pub w_bm25: f32,
     /// Chunk-to-document score aggregation.
     pub aggregation: Aggregation,
-    /// How many fused results the reranker rescores.
+    /// How many fused sources the reranker rescores (with `profile` `quality` and a
+    /// `models.reranker`); 0 turns reranking off.
     pub rerank_depth: usize,
+    /// Default retrieval profile; a search can override it ([`crate::engine::SearchOptions`]).
+    pub profile: Profile,
     /// Token budget for packed results (issue #26).
     pub budget_tokens: usize,
 }
@@ -215,6 +229,7 @@ impl Default for Retrieval {
             w_bm25: 1.0,
             aggregation: Aggregation::Max,
             rerank_depth: 20,
+            profile: Profile::Quality,
             budget_tokens: 2000,
         }
     }

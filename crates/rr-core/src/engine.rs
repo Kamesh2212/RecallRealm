@@ -14,11 +14,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::codec::Dictionary;
-use crate::config::Config;
+use crate::config::{Config, Profile};
 use crate::error::{Error, Result};
 use crate::filter::{ChunkMeta, SearchFilter};
 use crate::id::Namespace;
-use crate::models::{self, Embedder, EmbedderOptions};
+use crate::models::{self, Embedder, EmbedderOptions, PairScorer, Reranker};
 use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
 use crate::redact;
 use crate::retrieval;
@@ -52,8 +52,20 @@ pub struct Document {
 pub struct Hit {
     /// Identity of the source the evidence comes from.
     pub source: String,
-    /// Score after fusion (and reranking, when on).
+    /// Score after fusion (RRF).
     pub score: f32,
+    /// The cross-encoder's score when this source was reranked; `None` when reranking was off
+    /// or the source fell below `retrieval.rerank_depth`.
+    pub rerank: Option<f32>,
+}
+
+/// Per-search options for [`Engine::search_opts`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions {
+    /// Time windows the evidence must fall in.
+    pub filter: SearchFilter,
+    /// Overrides `retrieval.profile` for this search; `None` uses the configured one.
+    pub profile: Option<Profile>,
 }
 
 /// Where a model change stands (#22).
@@ -110,6 +122,8 @@ pub struct Engine {
     store: Store,
     config: Config,
     models: Option<VectorModels>,
+    /// The cross-encoder over the head of the fused list (#25); `None` when not configured.
+    reranker: Option<Reranker>,
     keyword_docs: Mutex<keyword::DocTable>,
     /// Every chunk's namespace, liveness and times, for the hard filters (#24).
     chunk_meta: Mutex<ChunkMeta>,
@@ -138,27 +152,11 @@ impl Engine {
         let store = Store::open(dir.join("memory.db"))?;
         let models = match &config.models.embedder {
             Some(name) => {
-                let spec = models::embedder_spec(name).ok_or_else(|| Error::Model {
-                    model: name.clone(),
-                    detail: format!(
-                        "not in the catalogue (known: {})",
-                        models::CATALOGUE
-                            .iter()
-                            .map(|m| m.name)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                })?;
+                let spec =
+                    models::embedder_spec(name).ok_or_else(|| uncatalogued(name, "embedder"))?;
                 let id = models::register(store.conn(), spec)?;
                 let state = settle_embedder_state(store.conn(), &dir, id)?;
-                let m = &config.models;
-                let opts = EmbedderOptions {
-                    models_dir: models::models_dir(m.dir.as_deref()),
-                    allow_download: m.download,
-                    threads: m.threads,
-                    idle_unload: (m.idle_unload_secs > 0)
-                        .then(|| std::time::Duration::from_secs(m.idle_unload_secs)),
-                };
+                let opts = model_options(&config);
                 let open = |id, embedder, dim| -> Result<Slot> {
                     let v = Vectors::open(store.conn(), &dir, id, dim, &config.vectors)?;
                     Ok(Slot {
@@ -183,11 +181,21 @@ impl Engine {
             }
             None => None,
         };
+        let reranker = match &config.models.reranker {
+            Some(name) => {
+                let spec =
+                    models::reranker_spec(name).ok_or_else(|| uncatalogued(name, "reranker"))?;
+                models::register(store.conn(), spec)?;
+                Some(Reranker::new(spec, model_options(&config)))
+            }
+            None => None,
+        };
         tracing::info!(store = %dir.display(), "engine opened");
         let engine = Self {
             store,
             config,
             models,
+            reranker,
             keyword_docs: Mutex::new(keyword::DocTable::new()),
             chunk_meta: Mutex::new(ChunkMeta::new()),
             dir,
@@ -551,13 +559,43 @@ impl Engine {
         query_time: &str,
         filter: &SearchFilter,
     ) -> Result<Vec<Hit>> {
-        self.search_by(namespace, query, k, query_time, filter, |q| {
-            self.query_vector(q)
-        })
+        self.search_by(
+            namespace,
+            query,
+            k,
+            query_time,
+            filter,
+            None,
+            self.reranker.as_ref().map(|r| r as &dyn PairScorer),
+            |q| self.query_vector(q),
+        )
+    }
+
+    /// [`Engine::search`] with per-search options: time windows, and a profile that overrides
+    /// `retrieval.profile` (`fast` skips the reranker).
+    pub fn search_opts(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+        opts: &SearchOptions,
+    ) -> Result<Vec<Hit>> {
+        self.search_by(
+            namespace,
+            query,
+            k,
+            query_time,
+            &opts.filter,
+            opts.profile,
+            self.reranker.as_ref().map(|r| r as &dyn PairScorer),
+            |q| self.query_vector(q),
+        )
     }
 
     /// Like [`Engine::search_filtered`], with query vectors from `encoder` instead of the active
     /// model. For tests and tools that bring their own encoder (as [`Engine::run_jobs_with`] does).
+    /// Never reranks; [`Engine::search_with_scorer`] does.
     pub fn search_with(
         &self,
         namespace: &str,
@@ -567,11 +605,38 @@ impl Engine {
         filter: &SearchFilter,
         encoder: &dyn Encoder,
     ) -> Result<Vec<Hit>> {
-        self.search_by(namespace, query, k, query_time, filter, |q| {
+        self.search_by(namespace, query, k, query_time, filter, None, None, |q| {
             Ok(encoder.encode(&[q])?.pop().expect("one input"))
         })
     }
 
+    /// Like [`Engine::search_opts`], with query vectors from `encoder` and `scorer` in place of
+    /// the configured reranker. For tests.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_scorer(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+        encoder: &dyn Encoder,
+        scorer: &dyn PairScorer,
+        opts: &SearchOptions,
+    ) -> Result<Vec<Hit>> {
+        self.search_by(
+            namespace,
+            query,
+            k,
+            query_time,
+            &opts.filter,
+            opts.profile,
+            Some(scorer),
+            |q| Ok(encoder.encode(&[q])?.pop().expect("one input")),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn search_by(
         &self,
         namespace: &str,
@@ -579,6 +644,8 @@ impl Engine {
         k: usize,
         query_time: &str,
         filter: &SearchFilter,
+        profile: Option<Profile>,
+        scorer: Option<&dyn PairScorer>,
         encode: impl FnOnce(&str) -> Result<Vec<f32>>,
     ) -> Result<Vec<Hit>> {
         // Relative dates in `query_time` are routing, not filtering: not used yet.
@@ -610,11 +677,94 @@ impl Engine {
             (r.w_vector, ranked(&vec_hits)),
             (r.w_bm25, ranked(&bm25_hits)),
         ];
-        Ok(retrieval::fuse(&lists, r.rrf_k)
-            .into_iter()
-            .take(k)
-            .map(|(source, score)| Hit { source, score })
-            .collect())
+        let fused = retrieval::fuse(&lists, r.rrf_k);
+        let depth = r.rerank_depth.min(fused.len());
+        let scorer =
+            scorer.filter(|_| depth > 0 && profile.unwrap_or(r.profile) == Profile::Quality);
+        let Some(scorer) = scorer else {
+            return Ok(fused
+                .into_iter()
+                .take(k)
+                .map(|(source, score)| Hit {
+                    source,
+                    score,
+                    rerank: None,
+                })
+                .collect());
+        };
+        // The chunk lists are best first, so the first chunk seen of a source is its best: in
+        // the vector list if it is there, else in the BM25 list (the harness's rule).
+        let mut passage_of: HashMap<&str, i64> = HashMap::with_capacity(depth);
+        let head: std::collections::HashSet<&str> =
+            fused[..depth].iter().map(|(s, _)| s.as_str()).collect();
+        for &(rowid, _) in vec_hits.iter().chain(&bm25_hits) {
+            let source = source_of.get(&rowid).map(String::as_str);
+            if let Some(source) = source.filter(|s| head.contains(s)) {
+                passage_of.entry(source).or_insert(rowid);
+            }
+        }
+        let rowids: Vec<i64> = fused[..depth]
+            .iter()
+            .map(|(s, _)| passage_of.get(s.as_str()).copied().unwrap_or(-1))
+            .collect();
+        let texts = self.chunk_texts(&rowids)?;
+        let passages: Vec<&str> = rowids
+            .iter()
+            .map(|r| texts.get(r).map_or("", String::as_str))
+            .collect();
+        let scores = scorer.score(query, &passages)?;
+        if scores.len() != depth {
+            return Err(Error::Model {
+                model: "reranker".into(),
+                detail: format!("{} scores for {depth} passages", scores.len()),
+            });
+        }
+        // Stable sort: equal scores keep their fused order.
+        let mut order: Vec<usize> = (0..depth).collect();
+        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        let mut fused: Vec<Option<(String, f32)>> = fused.into_iter().map(Some).collect();
+        let mut hits = Vec::with_capacity(k.min(fused.len()));
+        for i in order.into_iter().chain(depth..fused.len()).take(k) {
+            let (source, score) = fused[i].take().expect("each index once");
+            hits.push(Hit {
+                source,
+                score,
+                // Only head indices (< depth) have a score.
+                rerank: scores.get(i).copied(),
+            });
+        }
+        Ok(hits)
+    }
+
+    /// The stored text of each chunk in `rowids`, by rowid; chunks that no longer exist are
+    /// left out.
+    fn chunk_texts(&self, rowids: &[i64]) -> Result<HashMap<i64, String>> {
+        const BATCH: usize = 900;
+        let conn = self.store.conn();
+        let mut out = HashMap::with_capacity(rowids.len());
+        for batch in rowids.chunks(BATCH) {
+            let marks = vec!["?"; batch.len()].join(",");
+            let sql = format!(
+                "SELECT rowid, source_id, start, \"end\" FROM chunk WHERE rowid IN ({marks})"
+            );
+            let rows: Vec<(i64, i64, i64, i64)> = conn
+                .prepare_cached(&sql)?
+                .query_map(rusqlite::params_from_iter(batch), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (rowid, source, start, end) in rows {
+                let text = crate::store::text::read_range(
+                    conn,
+                    source,
+                    start as usize,
+                    end as usize,
+                    &Dictionary::None,
+                )?;
+                out.insert(rowid, text);
+            }
+        }
+        Ok(out)
     }
 
     /// The two candidate lists [`Engine::search_with`] fuses, as (chunk rowid, score), best
@@ -796,6 +946,34 @@ impl jobs::Handler for Unindex {
             }
         }
         out
+    }
+}
+
+/// The error for a model name the catalogue has no `kind` model for.
+fn uncatalogued(name: &str, kind: &str) -> Error {
+    Error::Model {
+        model: name.to_owned(),
+        detail: format!(
+            "not in the catalogue (known {kind}s: {})",
+            models::CATALOGUE
+                .iter()
+                .filter(|m| m.kind == kind)
+                .map(|m| m.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// How the configured models load: shared by the embedders and the reranker.
+fn model_options(config: &Config) -> EmbedderOptions {
+    let m = &config.models;
+    EmbedderOptions {
+        models_dir: models::models_dir(m.dir.as_deref()),
+        allow_download: m.download,
+        threads: m.threads,
+        idle_unload: (m.idle_unload_secs > 0)
+            .then(|| std::time::Duration::from_secs(m.idle_unload_secs)),
     }
 }
 

@@ -224,7 +224,11 @@ fn oracle_search(
     retrieval::fuse(&lists, r.rrf_k)
         .into_iter()
         .take(k)
-        .map(|(source, score)| Hit { source, score })
+        .map(|(source, score)| Hit {
+            source,
+            score,
+            rerank: None,
+        })
         .collect()
 }
 
