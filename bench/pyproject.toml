@@ -3,6 +3,7 @@ name = "rrbench"
 version = "0.1.0"
 description = "RecallRealm benchmark harness: runs every memory system on the same data, machine and metrics"
 requires-python = ">=3.11,<3.13"
+license = "MIT"
 dependencies = [
     "numpy>=1.26",
     "fastembed>=0.9",

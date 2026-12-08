@@ -7,6 +7,7 @@ name = "recallrealm"
 description = "Python binding for the RecallRealm core engine"
 requires-python = ">=3.11"
 dynamic = ["version"]
+license = "MIT"
 
 [tool.maturin]
 features = ["pyo3/extension-module"]

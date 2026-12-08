@@ -64,3 +64,7 @@ maturin build --release -m crates/rr-py/Cargo.toml
 | [0012](docs/adr/0012-security.md) | Redaction, poisoning defence, real deletion via secure_delete, namespaces |
 
 ADRs 0001–0006, 0008, 0009 and 0012 are **Accepted** (amended in review, issue #1). ADRs 0007, 0010 and 0011 belong to later phases and stay **Proposed**.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
