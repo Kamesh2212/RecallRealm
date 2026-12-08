@@ -16,8 +16,9 @@ use super::fetch::model_err;
 use super::lazy::{EmbedderOptions, LazyModel, Loaded};
 use crate::error::Result;
 
-/// Pairs per inference call.
-const BATCH: usize = 32;
+/// Pairs per inference call. A batch pads to its longest pair, so small batches of
+/// length-sorted pairs waste less; 8 was fastest on real LoCoMo pairs (1-32 measured, #25).
+const BATCH: usize = 8;
 
 /// Scores passages against a query; higher is more relevant. [`Reranker`] is the real one; tests
 /// use fakes.
@@ -230,5 +231,147 @@ mod tests {
         // Row 1: 2 + 4 + 3 specials = 9 > 8, truncated longest-first: the passage loses a token.
         assert_eq!(&t.ids[8..], &[1, 4, 5, 2, 6, 7, 6, 2]);
         assert_eq!(&t.type_ids[8..], &[0, 0, 0, 0, 1, 1, 1, 1]);
+    }
+
+    /// Where reranking time goes (#25): tokenisation vs ONNX, int8 vs fp32, threads, graph
+    /// optimisation, batch size and maximum pair length, on real pairs from `RR_PAIRS` (a JSON
+    /// list of `{query, passages}`). Prints one line per setting; asserts nothing.
+    #[test]
+    #[ignore = "needs RR_PAIRS and the downloaded rerankers; run with --release --nocapture"]
+    fn profile_reranker_settings() {
+        use std::time::Instant;
+
+        use ort::session::Session;
+        use ort::session::builder::GraphOptimizationLevel as Opt;
+
+        use crate::models::lazy::{environment, tokenizer};
+        use crate::models::{ensure, models_dir, reranker_spec};
+
+        let path = std::env::var("RR_PAIRS").expect("RR_PAIRS");
+        let sets: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let sets: Vec<(String, Vec<String>)> = sets
+            .iter()
+            .map(|s| {
+                let q = s["query"].as_str().unwrap().to_owned();
+                let p = s["passages"].as_array().unwrap();
+                (
+                    q,
+                    p.iter().map(|x| x.as_str().unwrap().to_owned()).collect(),
+                )
+            })
+            .collect();
+        let reps: usize = std::env::var("RR_REPS")
+            .ok()
+            .map_or(50, |r| r.parse().unwrap());
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+
+        let open = |name: &str, threads: usize, opt: Opt, max_len: usize| {
+            let spec = reranker_spec(name).unwrap();
+            let dir = ensure(spec, &models_dir(None), true).unwrap();
+            let mut b = Session::builder(environment().unwrap())
+                .unwrap()
+                .with_optimization_level(opt)
+                .map_err(|e| e.to_string())
+                .unwrap();
+            if threads > 0 {
+                b = b
+                    .with_intra_threads(threads)
+                    .map_err(|e| e.to_string())
+                    .unwrap();
+            }
+            let session = b.commit_from_file(dir.join(spec.onnx)).unwrap();
+            let names: Vec<&str> = session.inputs().iter().map(|i| i.name()).collect();
+            let (mask, type_ids) = (
+                names.contains(&"attention_mask"),
+                names.contains(&"token_type_ids"),
+            );
+            let mut tok = tokenizer(spec, &dir).unwrap();
+            tok.with_truncation(Some(TruncationParams {
+                max_length: max_len,
+                ..Default::default()
+            }))
+            .unwrap();
+            (
+                spec,
+                Loaded {
+                    session,
+                    tokenizer: tok,
+                    mask,
+                    type_ids,
+                },
+            )
+        };
+
+        // Token lengths per batch (unpadded), at the model's 512.
+        let (_, m) = open("ms-minilm", 0, Opt::Level3, 512);
+        let mut unpadded = m.tokenizer.clone();
+        unpadded.with_padding(None);
+        for (q, ps) in &sets {
+            let refs: Vec<&str> = ps.iter().map(String::as_str).collect();
+            let lens: Vec<usize> = encode_pairs(&unpadded, q, &refs)
+                .unwrap()
+                .iter()
+                .map(Encoding::len)
+                .collect();
+            eprintln!(
+                "tokens: max {} mean {:.0} min {}",
+                lens.iter().max().unwrap(),
+                lens.iter().sum::<usize>() as f64 / lens.len() as f64,
+                lens.iter().min().unwrap()
+            );
+        }
+
+        // `RR_GRID=batch` runs only the batch-size sweep of the int8 model.
+        let batch_only = std::env::var("RR_GRID").is_ok_and(|g| g == "batch");
+        let mut settings: Vec<(&str, usize, Opt, usize, usize)> = Vec::new();
+        for name in ["ms-minilm", "ms-minilm-fp32"] {
+            if batch_only && name != "ms-minilm" {
+                continue;
+            }
+            if !batch_only {
+                for threads in [0, 4, 6, 10] {
+                    settings.push((name, threads, Opt::Level3, 32, 512));
+                }
+                settings.push((name, 0, Opt::Level1, 32, 512));
+                settings.push((name, 0, Opt::Level3, 32, 256));
+            }
+            for batch in [1, 2, 4, 8, 16] {
+                settings.push((name, 0, Opt::Level3, batch, 512));
+            }
+        }
+        for (name, threads, opt, batch, max_len) in settings {
+            let (spec, mut m) = open(name, threads, opt, max_len);
+            let (mut tok_ms, mut total_ms) = (Vec::new(), Vec::new());
+            for rep in 0..=reps {
+                for (q, ps) in &sets {
+                    let mut refs: Vec<&str> = ps.iter().map(String::as_str).collect();
+                    refs.sort_by_key(|p| std::cmp::Reverse(p.len()));
+                    let t = Instant::now();
+                    for b in refs.chunks(batch) {
+                        encode_pairs(&m.tokenizer, q, b).unwrap();
+                    }
+                    let tok = t.elapsed().as_secs_f64() * 1e3;
+                    let t = Instant::now();
+                    for b in refs.chunks(batch) {
+                        run(spec, &mut m, q, b).unwrap();
+                    }
+                    if rep > 0 {
+                        // rep 0 warms up
+                        tok_ms.push(tok);
+                        total_ms.push(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+            }
+            let (tok, total) = (median(tok_ms), median(total_ms));
+            eprintln!(
+                "{name:<15} threads {threads:>2} opt {opt:?} batch {batch:>2} max {max_len}: \
+                 score {total:6.1} ms per 20 pairs (tokenise {tok:4.1} ms, onnx ~{:5.1} ms)",
+                total - tok
+            );
+        }
     }
 }
