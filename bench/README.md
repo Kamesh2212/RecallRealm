@@ -35,7 +35,8 @@ results/             run outputs (not in git)
 `crates/rr-py` into the bench venv by the command above (PowerShell; in bash, `VIRTUAL_ENV=.venv uvx ...`).
 `uv run --with maturin maturin develop` installs into a throwaway environment instead. Rebuild after
 engine changes. Options:
-`embed` (`none` for BM25 only), `w_bm25`, `w_vector`, `chunk`, `pool`, `rrf_k`, `agg` (`max|top2`);
+`embed` (`none` for BM25 only), `w_bm25`, `w_vector`, `chunk`, `pool`, `rrf_k`, `agg` (`max|top2`),
+`rerank` (`none` turns the default `ms-minilm` reranker off), `depth`, `maxtok`, `profile` (`quality|fast`);
 see `rrbench/systems/recallrealm_sys.py`. The binding is imported only when such a run starts.
 
 No LLM is used anywhere in the harness: RecallRealm is LLM-free, and so is the system it competes
