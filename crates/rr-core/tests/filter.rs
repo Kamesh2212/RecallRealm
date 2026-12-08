@@ -705,9 +705,49 @@ fn filter_table_full_load_at_scale() {
     let t = std::time::Instant::now();
     let (bytes, _) = eng.filter_table_stats().unwrap();
     let el = t.elapsed();
+    let t = std::time::Instant::now();
+    eng.filter_table_stats().unwrap();
     println!(
-        "chunks {chunks}: full load {:.1} ms, {:.2} MB",
+        "chunks {chunks}: full load {:.2} ms, {:.2} MB; refresh with nothing new {:.3} ms",
         el.as_secs_f64() * 1e3,
-        bytes as f64 / 1e6
+        bytes as f64 / 1e6,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
+
+/// The same at ~100k chunks on a synthetic store (no embedder, nothing indexed). Run with
+/// `--release --ignored --nocapture`.
+#[test]
+#[ignore = "timing; run with --release"]
+fn filter_table_full_load_100k() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Config::default();
+    c.models.embedder = None;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let mut rng = Rng(5);
+    for batch in 0..132 {
+        let docs: Vec<Document> = (0..100)
+            .map(|i| {
+                let parts: Vec<String> = (0..10).map(|_| sentence(&mut rng).repeat(12)).collect();
+                conv(&format!("d{batch}-{i}"), &parts, "2026-01-02T00:00:00Z")
+            })
+            .collect();
+        eng.ingest(&format!("ns{}", batch % 10), &docs).unwrap();
+    }
+    let chunks: i64 = eng
+        .store()
+        .conn()
+        .query_row("SELECT count(*) FROM chunk", [], |r| r.get(0))
+        .unwrap();
+    let t = std::time::Instant::now();
+    let (bytes, _) = eng.filter_table_stats().unwrap();
+    let el = t.elapsed();
+    let t = std::time::Instant::now();
+    eng.filter_table_stats().unwrap();
+    println!(
+        "chunks {chunks}: full load {:.1} ms, {:.2} MB; refresh with nothing new {:.3} ms",
+        el.as_secs_f64() * 1e3,
+        bytes as f64 / 1e6,
+        t.elapsed().as_secs_f64() * 1e3
     );
 }
