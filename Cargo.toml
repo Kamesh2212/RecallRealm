@@ -6,7 +6,7 @@ members = ["crates/rr-core", "crates/rr-py"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-license = "Apache-2.0"
+license = "MIT"
 repository = "https://github.com/Kamesh2212/RecallRealm"
 
 [workspace.lints.rust]
