@@ -35,6 +35,7 @@ impl Encoder for Fake {
 
 fn config(models: &Path) -> Config {
     let mut c = Config::default();
+    c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.dir = Some(models.to_string_lossy().into_owned());
     c.models.download = false;
     c

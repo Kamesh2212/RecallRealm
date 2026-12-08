@@ -11,6 +11,7 @@ Spec syntax (for --system):  recallrealm:key=value,key=value
   agg=max           retrieval.aggregation (max | top2)
   rerank=ms-minilm  models.reranker (`none`: no reranker)
   depth=20          retrieval.rerank_depth: fused sources the reranker rescores (0: off)
+  maxtok=0          retrieval.rerank_max_tokens: tokens per reranked pair (0: model maximum)
   profile=quality   retrieval.profile (quality | fast; fast skips the reranker)
 
 Keys left out keep the engine's defaults. `recallrealm` is imported only when a run opens the
@@ -55,6 +56,8 @@ def parse_spec(spec: str) -> dict:
             put("models", "reranker", None if value == "none" else value)
         elif key == "depth":
             put("retrieval", "rerank_depth", int(value))
+        elif key == "maxtok":
+            put("retrieval", "rerank_max_tokens", int(value))
         elif key == "profile":
             if value not in ("quality", "fast"):
                 raise SystemExit(f"recallrealm: profile must be quality or fast, not {value!r}")

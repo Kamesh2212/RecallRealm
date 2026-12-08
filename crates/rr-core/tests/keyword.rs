@@ -15,6 +15,7 @@ use rusqlite::Connection;
 /// The default configuration without an embedder: these tests need no model.
 fn keyword_only() -> Config {
     let mut c = Config::default();
+    c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.embedder = None;
     c
 }

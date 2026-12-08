@@ -295,6 +295,7 @@ impl Encoder for Fake {
 /// A config with a small HNSW threshold and save cadence, and no model download.
 fn config(models: &Path, hnsw_min: usize, save_every: usize) -> Config {
     let mut c = Config::default();
+    c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.dir = Some(models.to_string_lossy().into_owned());
     c.models.download = false;
     c.vectors.hnsw_min = hnsw_min;
@@ -1031,6 +1032,7 @@ fn recall_on_corpus_100k() {
     std::fs::create_dir_all(&dir_path).unwrap();
     let dir = &dir_path;
     let mut cfg = Config::default();
+    cfg.models.reranker = None; // default `cargo test` loads no real model (#25)
     cfg.models.dir = Some(models.path().to_string_lossy().into_owned());
     cfg.models.download = false;
     if let Some(o) = std::env::var("RR_OVERSAMPLE")

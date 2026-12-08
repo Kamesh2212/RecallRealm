@@ -136,7 +136,8 @@ impl Chunking {
 pub struct Models {
     /// Embedding model name; `None` disables the vector list.
     pub embedder: Option<String>,
-    /// Cross-encoder reranker; `None` disables reranking.
+    /// Cross-encoder reranker; `None` disables reranking. Default `ms-minilm` (int8): on the dev
+    /// split it adds 9-10 points of LoCoMo R@10 and leaves LongMemEval-S R@5 unchanged (#25).
     pub reranker: Option<String>,
     /// Unload models after this many idle seconds (ADR-0008); 0 keeps them loaded.
     pub idle_unload_secs: u64,
@@ -188,8 +189,14 @@ pub struct Retrieval {
     /// Chunk-to-document score aggregation.
     pub aggregation: Aggregation,
     /// How many fused sources the reranker rescores (with `profile` `quality` and a
-    /// `models.reranker`); 0 turns reranking off.
+    /// `models.reranker`); 0 turns reranking off. Default 100: at `pool` 50 that is the whole
+    /// fused list, and it beat 50, 30 and 20 on LoCoMo dev (#25).
     pub rerank_depth: usize,
+    /// Tokens per (query, passage) pair the reranker reads, cut longest side first (the passage;
+    /// the query only if longer than half the cap). 0 keeps the model's maximum (512 for
+    /// `ms-minilm`). Default 256: no measurable loss on either dev set (#25), and it bounds the
+    /// cost of a long chunk.
+    pub rerank_max_tokens: usize,
     /// Default retrieval profile; a search can override it ([`crate::engine::SearchOptions`]).
     pub profile: Profile,
     /// Token budget for packed results (issue #26).
@@ -210,7 +217,7 @@ impl Default for Models {
     fn default() -> Self {
         Self {
             embedder: Some("bge-small".into()),
-            reranker: None,
+            reranker: Some("ms-minilm".into()),
             idle_unload_secs: 300,
             dir: None,
             download: true,
@@ -228,7 +235,8 @@ impl Default for Retrieval {
             w_vector: 1.0,
             w_bm25: 1.0,
             aggregation: Aggregation::Max,
-            rerank_depth: 20,
+            rerank_depth: 100,
+            rerank_max_tokens: 256,
             profile: Profile::Quality,
             budget_tokens: 2000,
         }

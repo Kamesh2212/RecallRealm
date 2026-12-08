@@ -28,9 +28,9 @@ def test_parse_spec_none_embedder_and_empty():
 
 
 def test_parse_spec_reranker_keys():
-    assert parse_spec("rerank=ms-minilm,depth=30,profile=fast") == {
+    assert parse_spec("rerank=ms-minilm,depth=30,maxtok=256,profile=fast") == {
         "models": {"reranker": "ms-minilm"},
-        "retrieval": {"rerank_depth": 30, "profile": "fast"},
+        "retrieval": {"rerank_depth": 30, "rerank_max_tokens": 256, "profile": "fast"},
     }
     assert parse_spec("rerank=none,profile=quality") == {
         "models": {"reranker": None},

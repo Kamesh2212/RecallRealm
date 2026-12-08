@@ -186,7 +186,10 @@ impl Engine {
                 let spec =
                     models::reranker_spec(name).ok_or_else(|| uncatalogued(name, "reranker"))?;
                 models::register(store.conn(), spec)?;
-                Some(Reranker::new(spec, model_options(&config)))
+                Some(
+                    Reranker::new(spec, model_options(&config))
+                        .with_max_tokens(config.retrieval.rerank_max_tokens),
+                )
             }
             None => None,
         };

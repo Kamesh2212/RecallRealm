@@ -6,14 +6,12 @@ import pytest
 
 import recallrealm
 
-# No embedder: BM25 only, so the tests need no model download.
-NO_MODEL = {"models": {"embedder": None}}
+# No embedder and no reranker: BM25 only, so the tests need no model download.
+NO_MODEL = {"models": {"embedder": None, "reranker": None}}
 
 
 def test_open_ingest_search(tmp_path):
-    with recallrealm.Engine(
-        str(tmp_path), {"retrieval": {"w_bm25": 0.5}, **NO_MODEL}
-    ) as e:
+    with recallrealm.Engine(str(tmp_path), {"retrieval": {"w_bm25": 0.5}, **NO_MODEL}) as e:
         assert (
             e.ingest(
                 "personal",
@@ -90,9 +88,7 @@ def test_search_time_windows(tmp_path):
 
 def test_second_open_fails_clearly(tmp_path):
     first = recallrealm.Engine(str(tmp_path))
-    with pytest.raises(
-        recallrealm.StoreLocked, match="in use by another RecallRealm engine"
-    ):
+    with pytest.raises(recallrealm.StoreLocked, match="in use by another RecallRealm engine"):
         recallrealm.Engine(str(tmp_path))
     first.close()
     recallrealm.Engine(str(tmp_path)).close()

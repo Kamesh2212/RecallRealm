@@ -44,6 +44,7 @@ struct Fixture {
 fn open_with(edit: impl FnOnce(&mut Config)) -> Fixture {
     let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let mut c = Config::default();
+    c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.dir = Some(models.path().to_string_lossy().into_owned());
     c.models.download = false;
     edit(&mut c);
@@ -699,6 +700,7 @@ fn filter_table_full_load_at_scale() {
         return;
     };
     let mut c = Config::default();
+    c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.embedder = None;
     let eng = Engine::open(Path::new(&dir), c).unwrap();
     let chunks: i64 = eng
@@ -726,6 +728,7 @@ fn filter_table_full_load_at_scale() {
 fn filter_table_full_load_100k() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Config::default();
+    c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.embedder = None;
     let mut eng = Engine::open(dir.path(), c).unwrap();
     let mut rng = Rng(5);

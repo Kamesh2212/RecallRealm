@@ -31,6 +31,8 @@ pub trait PairScorer: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct Reranker {
     model: LazyModel,
+    /// Cap on tokens per pair (0: the model's own maximum).
+    max_tokens: usize,
 }
 
 impl Reranker {
@@ -39,7 +41,16 @@ impl Reranker {
     pub fn new(spec: &'static ModelSpec, opts: EmbedderOptions) -> Self {
         Self {
             model: LazyModel::new(spec, opts),
+            max_tokens: 0,
         }
+    }
+
+    /// Truncates each pair to at most `max` tokens, longest side first: the passage is cut, and
+    /// the query only if it is longer than half the cap. 0 keeps the model's maximum; a cap
+    /// above it has no effect.
+    pub fn with_max_tokens(mut self, max: usize) -> Self {
+        self.max_tokens = max;
+        self
     }
 
     /// The model this reranker runs.
@@ -84,6 +95,8 @@ impl Reranker {
         order.sort_by_key(|&i| std::cmp::Reverse(passages[i].len()));
         let mut out = vec![0f32; passages.len()];
         self.model.with(|model| {
+            cap_pairs(&mut model.tokenizer, self.max_tokens)
+                .map_err(|e| model_err(spec, format!("tokenizer: {e}")))?;
             for batch in order.chunks(BATCH) {
                 let texts: Vec<&str> = batch.iter().map(|&i| passages[i]).collect();
                 for (&i, s) in batch.iter().zip(run(spec, model, query, &texts)?) {
@@ -100,6 +113,19 @@ impl PairScorer for Reranker {
     fn score(&self, query: &str, passages: &[&str]) -> Result<Vec<f32>> {
         Reranker::score(self, query, passages)
     }
+}
+
+/// Lowers the tokenizer's truncation length to `max` if it is set and smaller; idempotent.
+fn cap_pairs(tokenizer: &mut Tokenizer, max: usize) -> tokenizers::Result<()> {
+    if let Some(t) = tokenizer
+        .get_truncation()
+        .filter(|t| max > 0 && t.max_length > max)
+    {
+        let mut t = t.clone();
+        t.max_length = max;
+        tokenizer.with_truncation(Some(t))?;
+    }
+    Ok(())
 }
 
 /// Tokenises `(query, passage)` pairs with special tokens, padding and truncation as the
@@ -231,6 +257,21 @@ mod tests {
         // Row 1: 2 + 4 + 3 specials = 9 > 8, truncated longest-first: the passage loses a token.
         assert_eq!(&t.ids[8..], &[1, 4, 5, 2, 6, 7, 6, 2]);
         assert_eq!(&t.type_ids[8..], &[0, 0, 0, 0, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn cap_pairs_cuts_the_passage_first_and_never_raises_the_limit() {
+        let mut tok = tiny_tokenizer();
+        cap_pairs(&mut tok, 0).unwrap();
+        assert_eq!(tok.get_truncation().unwrap().max_length, 8);
+        cap_pairs(&mut tok, 100).unwrap();
+        assert_eq!(tok.get_truncation().unwrap().max_length, 8);
+        cap_pairs(&mut tok, 7).unwrap();
+        let enc = encode_pairs(&tok, "who won", &["the cup the cup"]).unwrap();
+        // [CLS] who won [SEP] the cup [SEP]: the query (half the budget or less) stays whole.
+        assert_eq!(enc[0].get_ids(), &[1, 4, 5, 2, 6, 7, 2]);
+        cap_pairs(&mut tok, 7).unwrap();
+        assert_eq!(tok.get_truncation().unwrap().max_length, 7);
     }
 
     /// Where reranking time goes (#25): tokenisation vs ONNX, int8 vs fp32, threads, graph

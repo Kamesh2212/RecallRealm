@@ -58,6 +58,7 @@ impl Encoder for Fake {
 
 fn config(sqlite_copy: bool, models: &Path) -> Config {
     let mut c = Config::default();
+    c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.dir = Some(models.to_string_lossy().into_owned());
     c.models.download = false;
     c.chunking.max_chars = 120;
@@ -391,6 +392,7 @@ fn an_encoder_of_the_wrong_dimension_is_refused() {
 fn no_embedder_means_no_vectors() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Config::default();
+    c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.embedder = None;
     let mut eng = Engine::open(dir.path(), c).unwrap();
     eng.ingest("personal", &[convo("a", 3)]).unwrap();

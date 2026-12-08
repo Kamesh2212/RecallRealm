@@ -6,7 +6,9 @@ use rr_core::{Config, Document, Engine, Error, Profile};
 #[test]
 fn open_ingest_search_close() {
     let dir = tempfile::tempdir().unwrap();
-    let mut engine = Engine::open(dir.path(), Config::default()).unwrap();
+    let mut c = Config::default();
+    c.models.reranker = None;
+    let mut engine = Engine::open(dir.path(), c).unwrap();
     let doc = Document {
         id: "s1".into(),
         text: "I moved to Lisbon.".into(),

@@ -283,7 +283,22 @@ fn engine_registers_its_embedder_without_loading_it() {
     let n: i64 = eng
         .store()
         .conn()
-        .query_row("SELECT count(*) FROM model", [], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM model WHERE kind = 'embedder'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    // The default reranker is registered too, and also not loaded.
+    let n: i64 = eng
+        .store()
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM model WHERE kind = 'reranker' AND name = 'ms-minilm'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(n, 1);
 }
