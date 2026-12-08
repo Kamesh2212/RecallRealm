@@ -130,16 +130,33 @@ impl PyEngine {
         self.with(|e| e.ingest(namespace, &docs))
     }
 
-    /// Source ids of the best `k` results, best first.
-    #[pyo3(signature = (namespace, query, k, query_time=""))]
+    /// Source ids of the best `k` results, best first. Optional time windows, unix ms, half-open
+    /// `[from, to)`: `recorded_*` (when the store learned a chunk) and `event_*` (when it
+    /// happened; a chunk with no event time is left out once an event bound is given).
+    #[pyo3(signature = (namespace, query, k, query_time="", recorded_from=None, recorded_to=None, event_from=None, event_to=None))]
+    #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
         namespace: &str,
         query: &str,
         k: usize,
         query_time: &str,
+        recorded_from: Option<i64>,
+        recorded_to: Option<i64>,
+        event_from: Option<i64>,
+        event_to: Option<i64>,
     ) -> PyResult<Vec<String>> {
-        self.with(|e| e.search(namespace, query, k, query_time))
+        let filter = rr_core::SearchFilter {
+            recorded: rr_core::TimeRange {
+                from: recorded_from,
+                to: recorded_to,
+            },
+            event: rr_core::TimeRange {
+                from: event_from,
+                to: event_to,
+            },
+        };
+        self.with(|e| e.search_filtered(namespace, query, k, query_time, &filter))
             .map(|hits| hits.into_iter().map(|h| h.source).collect())
     }
 

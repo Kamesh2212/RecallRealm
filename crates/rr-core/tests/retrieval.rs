@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use rr_core::vectors::Encoder;
-use rr_core::{Config, Document, Engine, Hit};
+use rr_core::{Config, Document, Engine, Hit, SearchFilter};
 
 const DIM: usize = 384;
 
@@ -86,7 +86,8 @@ fn three_docs(edit: impl FnOnce(&mut Config)) -> Fixture {
 }
 
 fn search(eng: &Engine, ns: &str, q: &str, k: usize) -> Vec<Hit> {
-    eng.search_with(ns, q, k, "", &Fake).unwrap()
+    eng.search_with(ns, q, k, "", &SearchFilter::default(), &Fake)
+        .unwrap()
 }
 
 fn ids(hits: &[Hit]) -> Vec<&str> {

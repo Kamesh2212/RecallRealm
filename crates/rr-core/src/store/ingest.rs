@@ -155,6 +155,7 @@ fn create<M: Measure>(
     chunker: &Chunker<M>,
     dict: &Dictionary,
 ) -> Result<Ingested> {
+    let recorded = now_ms();
     tx.execute(
         "INSERT INTO source(namespace, identity, version, kind, sha256, length, created_at, recorded_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -166,7 +167,7 @@ fn create<M: Measure>(
             &sha[..],
             src.text.len() as i64,
             src.created_at,
-            now_ms()
+            recorded
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -175,6 +176,13 @@ fn create<M: Measure>(
             "INSERT INTO source_version(source_id, previous_source_id, reason) VALUES (?1, ?2, 'rewrite')",
             params![id, prev],
         )?;
+        // The previous version's chunks stay as evidence (ADR-0002) but leave search, in this
+        // transaction, so a crash never leaves both versions live.
+        tx.execute(
+            "INSERT INTO chunk_retired(chunk) SELECT rowid FROM chunk WHERE source_id = ?1 ORDER BY rowid",
+            [prev],
+        )?;
+        prune_retired(tx)?;
     }
     if let Some(raw) = &src.raw {
         text::put_raw(tx, id, raw)?;
@@ -196,6 +204,7 @@ fn create<M: Measure>(
         &span_rows,
         &chunker.describe(),
         &hashes,
+        recorded,
     )?;
     Ok(Ingested {
         source_id: id,
@@ -270,6 +279,7 @@ fn append<M: Measure>(
         &span_rows,
         &chunker.describe(),
         &hashes,
+        now_ms(),
     )?;
     for &(rowid, _, _) in &stored[keep..] {
         tx.execute(
@@ -279,6 +289,7 @@ fn append<M: Measure>(
         tx.execute("DELETE FROM chunk WHERE rowid = ?1", [rowid])?;
         add_job(tx, JOB_UNINDEX, rowid)?;
     }
+    retire(tx, stored[keep..].iter().map(|&(rowid, _, _)| rowid))?;
     Ok(Ingested {
         source_id: l.id,
         version: l.version,
@@ -352,6 +363,7 @@ fn put_chunks(
     span_rows: &[i64],
     chunker: &str,
     hashes: &Prefixes,
+    recorded: i64,
 ) -> Result<()> {
     // Explicit rowids, past every rowid ever used (see `rowid_floor`).
     let first: i64 = tx.query_row(
@@ -361,8 +373,8 @@ fn put_chunks(
         |r| r.get(0),
     )?;
     let mut stmt = tx.prepare_cached(
-        "INSERT INTO chunk(rowid, id, source_id, span_first, span_last, token_count, chunker, start, \"end\")
-         VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO chunk(rowid, id, source_id, span_first, span_last, token_count, chunker, start, \"end\", recorded_at)
+         VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?10)",
     )?;
     for (i, c) in chunks.iter().enumerate() {
         let next = first + i as i64;
@@ -377,7 +389,8 @@ fn put_chunks(
             chunker,
             r.start as i64,
             r.end as i64,
-            next
+            next,
+            recorded
         ])?;
         add_job(tx, JOB_INDEX, next)?;
     }
@@ -400,6 +413,44 @@ fn put_redactions<'r>(
             r.kind,
             r.original
         ])?;
+    }
+    Ok(())
+}
+
+/// Rows of `chunk_retired` kept by [`prune_retired`]; a reader further behind reloads in full.
+pub(crate) const RETIRED_KEEP: i64 = 100_000;
+
+/// Logs `chunks` as gone from search (`chunk_retired`), then prunes the log. Call in the
+/// transaction that removes or supersedes them.
+pub(crate) fn retire(tx: &Connection, chunks: impl IntoIterator<Item = i64>) -> Result<()> {
+    let mut any = false;
+    {
+        let mut st = tx.prepare_cached("INSERT INTO chunk_retired(chunk) VALUES (?1)")?;
+        for c in chunks {
+            st.execute([c])?;
+            any = true;
+        }
+    }
+    if any {
+        prune_retired(tx)?;
+    }
+    Ok(())
+}
+
+/// Keeps the newest [`RETIRED_KEEP`] rows of `chunk_retired`. Seqs are contiguous (only a prefix is
+/// ever pruned), so the size is `max - min + 1`, two lookups on the primary key.
+fn prune_retired(tx: &Connection) -> Result<()> {
+    let (lo, hi): (Option<i64>, Option<i64>) =
+        tx.query_row("SELECT min(seq), max(seq) FROM chunk_retired", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    if let (Some(lo), Some(hi)) = (lo, hi)
+        && hi - lo + 1 > RETIRED_KEEP
+    {
+        tx.execute(
+            "DELETE FROM chunk_retired WHERE seq <= ?1",
+            [hi - RETIRED_KEEP],
+        )?;
     }
     Ok(())
 }

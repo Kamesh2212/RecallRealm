@@ -9,6 +9,7 @@ pub mod codec;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod filter;
 pub mod id;
 pub mod jobs;
 pub mod keyword;
@@ -22,6 +23,7 @@ pub mod vectors;
 pub use config::Config;
 pub use engine::{BuildProgress, Document, EmbedderStatus, Engine, Hit};
 pub use error::{Error, Result};
+pub use filter::{SearchFilter, TimeRange};
 
 /// The engine version, as built.
 pub fn version() -> &'static str {

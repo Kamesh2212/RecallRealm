@@ -16,6 +16,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior};
 use crate::codec::Dictionary;
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::filter::{ChunkMeta, SearchFilter};
 use crate::id::Namespace;
 use crate::models::{self, Embedder, EmbedderOptions};
 use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
@@ -27,6 +28,9 @@ use crate::store::ingest::JOB_UNINDEX;
 use crate::store::ingest::{self, Ingested};
 use crate::vectors::{self, Encoder, Vectors};
 use crate::{jobs, keyword};
+
+/// A candidate list: (chunk rowid, score), best first.
+pub type Candidates = Vec<(i64, f64)>;
 
 /// A document to ingest: the harness's `Doc`.
 #[derive(Debug, Clone, Default)]
@@ -107,6 +111,8 @@ pub struct Engine {
     config: Config,
     models: Option<VectorModels>,
     keyword_docs: Mutex<keyword::DocTable>,
+    /// Every chunk's namespace, liveness and times, for the hard filters (#24).
+    chunk_meta: Mutex<ChunkMeta>,
     dir: PathBuf,
     _lock: File,
 }
@@ -183,6 +189,7 @@ impl Engine {
             config,
             models,
             keyword_docs: Mutex::new(keyword::DocTable::new()),
+            chunk_meta: Mutex::new(ChunkMeta::new()),
             dir,
             _lock: lock,
         };
@@ -248,6 +255,7 @@ impl Engine {
     /// The `k` chunks nearest to `query` by the active model's vectors, best first. Empty when no
     /// embedder is configured. While a new model is built, the old (active) model answers; if it
     /// can no longer be loaded, this fails with [`Error::Model`] until the new model takes over.
+    /// Unfiltered: every vector in the file, whatever its namespace or version.
     pub fn vector_search(&self, query: &str, k: usize) -> Result<Vec<vectors::Hit>> {
         let Some(m) = &self.models else {
             return Ok(Vec::new());
@@ -260,10 +268,32 @@ impl Engine {
 
     /// Like [`Engine::vector_search`] with a query vector already encoded by the active model.
     pub fn vector_search_vec(&self, query: &[f32], k: usize) -> Result<Vec<vectors::Hit>> {
+        self.vector_search_in(query, k, None)
+    }
+
+    /// [`Engine::vector_search_vec`] among the chunks `filter` accepts, with their count (which
+    /// routes between exact and HNSW search).
+    fn vector_search_in(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: Option<(vectors::Filter<'_>, usize)>,
+    ) -> Result<Vec<vectors::Hit>> {
         match &self.models {
-            Some(m) => m.active.lock().search(query, k, None),
+            Some(m) => m.active.lock().search(query, k, filter),
             None => Ok(Vec::new()),
         }
+    }
+
+    /// The active model's vector for `query`.
+    fn query_vector(&self, query: &str) -> Result<Vec<f32>> {
+        let Some(m) = &self.models else {
+            return Ok(Vec::new());
+        };
+        let Some(embedder) = &m.active.embedder else {
+            return Err(self.unloadable_active(m));
+        };
+        embedder.query(query)
     }
 
     fn unloadable_active(&self, m: &VectorModels) -> Error {
@@ -460,7 +490,8 @@ impl Engine {
     }
 
     /// The best `k` chunks of `namespace` for `query` by BM25 alone, as (chunk rowid, score),
-    /// best first. Keeps the keyword index's per-chunk table in memory between calls.
+    /// best first. Keeps the keyword index's per-chunk table in memory between calls. Unfiltered
+    /// beyond the namespace: replaced and superseded chunks still indexed are included.
     pub fn keyword_search(
         &self,
         namespace: &str,
@@ -468,6 +499,16 @@ impl Engine {
         k: usize,
     ) -> Result<Vec<(i64, f64)>> {
         Namespace::new(namespace)?;
+        self.keyword_list(namespace, query, k, &|_| true)
+    }
+
+    fn keyword_list(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        accept: &dyn Fn(i64) -> bool,
+    ) -> Result<Vec<(i64, f64)>> {
         let mut docs = self
             .keyword_docs
             .lock()
@@ -479,6 +520,7 @@ impl Engine {
             query,
             k,
             &self.config.keyword,
+            accept,
         )
     }
 
@@ -488,7 +530,7 @@ impl Engine {
     /// The default path (#23, ADR-0006): the best `retrieval.chunk_candidates` chunks by vector
     /// and by BM25, each list aggregated to sources and cut to `max(pool, k)`, then fused with
     /// weighted RRF. The vector list is skipped without an embedder or when `w_vector` is 0, the
-    /// BM25 list when `w_bm25` is 0.
+    /// BM25 list when `w_bm25` is 0. Both lists hold only live chunks of `namespace` (#24).
     pub fn search(
         &self,
         namespace: &str,
@@ -496,24 +538,37 @@ impl Engine {
         k: usize,
         query_time: &str,
     ) -> Result<Vec<Hit>> {
-        self.search_by(namespace, query, k, query_time, |q, n| {
-            self.vector_search(q, n)
+        self.search_filtered(namespace, query, k, query_time, &SearchFilter::default())
+    }
+
+    /// [`Engine::search`] inside the time windows of `filter`. The windows apply inside each
+    /// candidate list, before its top-n, like the namespace and liveness filters.
+    pub fn search_filtered(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+        filter: &SearchFilter,
+    ) -> Result<Vec<Hit>> {
+        self.search_by(namespace, query, k, query_time, filter, |q| {
+            self.query_vector(q)
         })
     }
 
-    /// Like [`Engine::search`], with query vectors from `encoder` instead of the active model.
-    /// For tests and tools that bring their own encoder (as [`Engine::run_jobs_with`] does).
+    /// Like [`Engine::search_filtered`], with query vectors from `encoder` instead of the active
+    /// model. For tests and tools that bring their own encoder (as [`Engine::run_jobs_with`] does).
     pub fn search_with(
         &self,
         namespace: &str,
         query: &str,
         k: usize,
         query_time: &str,
+        filter: &SearchFilter,
         encoder: &dyn Encoder,
     ) -> Result<Vec<Hit>> {
-        self.search_by(namespace, query, k, query_time, |q, n| {
-            let v = encoder.encode(&[q])?.pop().expect("one input");
-            self.vector_search_vec(&v, n)
+        self.search_by(namespace, query, k, query_time, filter, |q| {
+            Ok(encoder.encode(&[q])?.pop().expect("one input"))
         })
     }
 
@@ -523,35 +578,20 @@ impl Engine {
         query: &str,
         k: usize,
         query_time: &str,
-        vector_search: impl FnOnce(&str, usize) -> Result<Vec<vectors::Hit>>,
+        filter: &SearchFilter,
+        encode: impl FnOnce(&str) -> Result<Vec<f32>>,
     ) -> Result<Vec<Hit>> {
-        Namespace::new(namespace)?;
-        // Time filters are #24.
+        // Relative dates in `query_time` are routing, not filtering: not used yet.
         let _ = query_time;
-        if query.trim().is_empty() || k == 0 {
+        if k == 0 {
+            Namespace::new(namespace)?;
             return Ok(Vec::new());
         }
         let r = &self.config.retrieval;
-        let n = r.chunk_candidates;
-        // Lists run one after the other; parallel lists and time budgets are #29.
-        let vec_hits: Vec<(i64, f64)> = if self.models.is_some() && r.w_vector != 0.0 {
-            vector_search(query, n)?
-                .into_iter()
-                .map(|h| (h.rowid, f64::from(h.score)))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let bm25_hits = if r.w_bm25 != 0.0 {
-            self.keyword_search(namespace, query, n)?
-        } else {
-            Vec::new()
-        };
+        let (vec_hits, bm25_hits) = self.lists(namespace, query, filter, encode)?;
         if vec_hits.is_empty() && bm25_hits.is_empty() {
             return Ok(Vec::new());
         }
-        // #24: the namespace (and deletion) filter belongs inside the vector search; here it is
-        // applied after the top-n, so other namespaces' chunks can crowd this one out.
         let rowids: Vec<i64> = vec_hits
             .iter()
             .chain(&bm25_hits)
@@ -577,10 +617,86 @@ impl Engine {
             .collect())
     }
 
+    /// The two candidate lists [`Engine::search_with`] fuses, as (chunk rowid, score), best
+    /// first: the best `retrieval.chunk_candidates` live chunks of `namespace` inside `filter`'s
+    /// windows, by vector (with `encoder`) and by BM25. For tests and diagnostics.
+    #[doc(hidden)]
+    pub fn candidate_lists_with(
+        &self,
+        namespace: &str,
+        query: &str,
+        filter: &SearchFilter,
+        encoder: &dyn Encoder,
+    ) -> Result<(Candidates, Candidates)> {
+        self.lists(namespace, query, filter, |q| {
+            Ok(encoder.encode(&[q])?.pop().expect("one input"))
+        })
+    }
+
+    /// The vector and BM25 candidate lists, each filtered inside its own search (#24).
+    fn lists(
+        &self,
+        namespace: &str,
+        query: &str,
+        filter: &SearchFilter,
+        encode: impl FnOnce(&str) -> Result<Vec<f32>>,
+    ) -> Result<(Candidates, Candidates)> {
+        Namespace::new(namespace)?;
+        if query.trim().is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let r = &self.config.retrieval;
+        let n = r.chunk_candidates;
+        // Encoded before the lock, so the embedder never runs while the filter table is held.
+        let query_vec = if self.models.is_some() && r.w_vector != 0.0 {
+            Some(encode(query)?)
+        } else {
+            None
+        };
+        // Held for both lists. Lock order: chunk_meta, then a vector slot or keyword_docs.
+        let mut guard = self
+            .chunk_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.refresh(self.store.conn())?;
+        let meta: &ChunkMeta = &guard;
+        let Some(ns_id) = meta.ns_id(namespace) else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let accept = |rowid: i64| meta.accepts(rowid, ns_id, filter);
+        // Lists run one after the other; parallel lists and time budgets are #29.
+        let vec_hits: Vec<(i64, f64)> = if let Some(q) = query_vec {
+            let count = meta.count(ns_id, filter);
+            self.vector_search_in(&q, n, Some((&accept, count)))?
+                .into_iter()
+                .map(|h| (h.rowid, f64::from(h.score)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let bm25_hits = if r.w_bm25 != 0.0 {
+            self.keyword_list(namespace, query, n, &accept)?
+        } else {
+            Vec::new()
+        };
+        Ok((vec_hits, bm25_hits))
+    }
+
+    /// Bytes and full loads of the in-memory filter table, after bringing it up to date. For
+    /// diagnostics and the footprint report.
+    #[doc(hidden)]
+    pub fn filter_table_stats(&self) -> Result<(usize, u64)> {
+        let mut m = self
+            .chunk_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        m.refresh(self.store.conn())?;
+        Ok((m.bytes(), m.full_loads()))
+    }
+
     /// The source identity of each chunk in `rowids` that still exists in `namespace` and
-    /// belongs to its source's latest version. A rewrite keeps the old version's chunks (and
-    /// their index entries), and an append deletes the chunks it replaces, so both are left out,
-    /// as are deleted sources and other namespaces.
+    /// belongs to its source's latest version. The candidate lists already hold only such
+    /// chunks (#24); this maps them to sources and checks again against the store.
     fn sources_of(&self, namespace: &str, rowids: &[i64]) -> Result<HashMap<i64, String>> {
         // Under SQLite's default limit of 999 bound parameters, with one for the namespace.
         const BATCH: usize = 900;
