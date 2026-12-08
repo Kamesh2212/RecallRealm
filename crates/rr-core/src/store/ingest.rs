@@ -440,11 +440,10 @@ pub(crate) fn retire(tx: &Connection, chunks: impl IntoIterator<Item = i64>) -> 
 /// Keeps the newest [`RETIRED_KEEP`] rows of `chunk_retired`. Seqs are contiguous (only a prefix is
 /// ever pruned), so the size is `max - min + 1`, two lookups on the primary key.
 fn prune_retired(tx: &Connection) -> Result<()> {
-    let (lo, hi): (Option<i64>, Option<i64>) = tx.query_row(
-        "SELECT min(seq), max(seq) FROM chunk_retired",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (lo, hi): (Option<i64>, Option<i64>) =
+        tx.query_row("SELECT min(seq), max(seq) FROM chunk_retired", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
     if let (Some(lo), Some(hi)) = (lo, hi)
         && hi - lo + 1 > RETIRED_KEEP
     {

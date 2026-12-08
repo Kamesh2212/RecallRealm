@@ -236,10 +236,12 @@ pub fn search(
     k: usize,
     p: &config::Keyword,
 ) -> Result<Vec<(i64, f64)>> {
-    search_with(conn, &mut DocTable::new(), ns, query, k, p)
+    search_with(conn, &mut DocTable::new(), ns, query, k, p, &|_| true)
 }
 
-/// [`search`] with a [`DocTable`] kept between searches (refreshed here).
+/// [`search`] with a [`DocTable`] kept between searches (refreshed here), among the chunks
+/// `accept` keeps (#24). Term statistics stay those of the whole namespace (`kw_stat`, document
+/// frequency over its indexed chunks), so a chunk's score does not depend on the filter.
 pub fn search_with(
     conn: &Connection,
     table: &mut DocTable,
@@ -247,6 +249,7 @@ pub fn search_with(
     query: &str,
     k: usize,
     p: &config::Keyword,
+    accept: &dyn Fn(i64) -> bool,
 ) -> Result<Vec<(i64, f64)>> {
     let stat: Option<(i64, i64, i64)> = conn
         .prepare_cached("SELECT docs, len, len_content FROM kw_stat WHERE namespace = ?1")?
@@ -300,17 +303,21 @@ pub fn search_with(
             occ.sort_unstable();
         }
         hits.clear();
+        let mut df = 0usize;
         for run in occ.chunk_by(|a, b| a == b) {
             let d = get(doc_rows, run[0]);
             if d.ns == ns_id {
-                let dl = if p.stop_words { d.len_content } else { d.len };
-                hits.push((run[0], run.len() as f64, f64::from(dl)));
+                df += 1;
+                if accept(run[0]) {
+                    let dl = if p.stop_words { d.len_content } else { d.len };
+                    hits.push((run[0], run.len() as f64, f64::from(dl)));
+                }
             }
         }
         if hits.is_empty() {
             continue;
         }
-        let w = idf(docs as f64, hits.len() as f64);
+        let w = idf(docs as f64, df as f64);
         for &(doc, f, dl) in &hits {
             let norm = p.k1 * (1.0 - p.b + p.b * dl / avg);
             let slot = &mut acc[doc as usize];

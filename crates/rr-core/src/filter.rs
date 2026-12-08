@@ -121,8 +121,7 @@ impl ChunkMeta {
         } else {
             self.load_chunks(&tx, self.max_rowid)?;
             if last > self.seq {
-                let mut st =
-                    tx.prepare_cached("SELECT chunk FROM chunk_retired WHERE seq > ?1")?;
+                let mut st = tx.prepare_cached("SELECT chunk FROM chunk_retired WHERE seq > ?1")?;
                 let mut rows = st.query([self.seq])?;
                 while let Some(r) = rows.next()? {
                     self.retire(r.get(0)?);
@@ -182,7 +181,10 @@ impl ChunkMeta {
 
     /// Takes chunk `rowid` out of search; idempotent.
     fn retire(&mut self, rowid: i64) {
-        let Some(m) = usize::try_from(rowid).ok().and_then(|i| self.rows.get_mut(i)) else {
+        let Some(m) = usize::try_from(rowid)
+            .ok()
+            .and_then(|i| self.rows.get_mut(i))
+        else {
             return;
         };
         if m.ns != 0 {
@@ -233,6 +235,7 @@ impl ChunkMeta {
     /// The live chunks as (rowid, namespace, recorded, event) and the live count per namespace,
     /// by name, to compare two tables whatever order they met the namespaces in.
     #[cfg(test)]
+    #[allow(clippy::type_complexity)]
     fn snapshot(&self) -> (Vec<(i64, String, i64, i64)>, Vec<(String, usize)>) {
         let by_id: HashMap<u32, &str> = self.names.iter().map(|(k, &v)| (v, k.as_str())).collect();
         let rows = self
@@ -352,13 +355,21 @@ mod tests {
                 // new or append
                 0 | 1 => {
                     entry.0 += 1 + rng.next(4);
-                    put(&store, ns, &source(&id, entry.0, &"!".repeat(entry.1 as usize)));
+                    put(
+                        &store,
+                        ns,
+                        &source(&id, entry.0, &"!".repeat(entry.1 as usize)),
+                    );
                 }
                 // rewrite
                 2 => {
                     entry.1 += 1;
                     entry.0 = 1 + rng.next(6);
-                    put(&store, ns, &source(&id, entry.0, &"!".repeat(entry.1 as usize)));
+                    put(
+                        &store,
+                        ns,
+                        &source(&id, entry.0, &"!".repeat(entry.1 as usize)),
+                    );
                 }
                 // delete
                 _ => {
@@ -400,7 +411,10 @@ mod tests {
         assert_eq!(m.snapshot(), fresh(&store).snapshot());
         // Pruned to nothing at all: still a gap.
         put(&store, "a", &source("x", 3, "!!!"));
-        store.conn().execute("DELETE FROM chunk_retired", []).unwrap();
+        store
+            .conn()
+            .execute("DELETE FROM chunk_retired", [])
+            .unwrap();
         m.refresh(store.conn()).unwrap();
         assert_eq!(m.full_loads(), 3);
         assert_eq!(m.snapshot(), fresh(&store).snapshot());
@@ -445,12 +459,18 @@ mod tests {
         };
         assert!(!old.is_empty() && !new.is_empty());
         let store = Store::open(&db).unwrap();
-        assert_eq!(store.schema_version().unwrap(), crate::store::SCHEMA_VERSION);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            crate::store::SCHEMA_VERSION
+        );
         assert!(store.backup_path().is_some());
         let m = fresh(&store);
         let a = m.ns_id("a").unwrap();
         let f = SearchFilter::default();
-        assert!(old.iter().all(|&r| !m.accepts(r, a, &f)), "old version left out");
+        assert!(
+            old.iter().all(|&r| !m.accepts(r, a, &f)),
+            "old version left out"
+        );
         assert!(new.iter().all(|&r| m.accepts(r, a, &f)));
         assert_eq!(m.count(a, &f), new.len());
         // Old rows use the source's recorded time.
@@ -474,7 +494,9 @@ mod tests {
         let m = fresh(&store);
         let (a, b) = (m.ns_id("a").unwrap(), m.ns_id("b").unwrap());
         let all = SearchFilter::default();
-        let rows: Vec<i64> = (0..=m.max_rowid).filter(|&r| m.accepts(r, a, &all)).collect();
+        let rows: Vec<i64> = (0..=m.max_rowid)
+            .filter(|&r| m.accepts(r, a, &all))
+            .collect();
         assert_eq!(rows.len(), m.count(a, &all));
         assert!(rows.iter().all(|&r| !m.accepts(r, b, &all)));
         assert!(!m.accepts(-1, a, &all) && !m.accepts(1 << 40, a, &all));

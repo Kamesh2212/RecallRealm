@@ -272,7 +272,11 @@ fn ingest_and_delete_log_retired_chunks_and_record_time() {
         let grown = put(c, "personal", &source(n));
         assert_eq!(grown.outcome, Outcome::Appended);
         let after = chunk_rows(c, v1.source_id);
-        let removed: Vec<i64> = before.iter().copied().filter(|r| !after.contains(r)).collect();
+        let removed: Vec<i64> = before
+            .iter()
+            .copied()
+            .filter(|r| !after.contains(r))
+            .collect();
         assert_eq!(removed.len(), grown.chunks_removed);
         gone.extend(removed);
         assert_eq!(retired(c), gone);
@@ -294,14 +298,20 @@ fn ingest_and_delete_log_retired_chunks_and_record_time() {
     let mut want = gone.clone();
     want.extend(&after);
     assert_eq!(retired(c), want);
-    assert_eq!(chunk_rows(c, v1.source_id), after, "old version kept as evidence");
+    assert_eq!(
+        chunk_rows(c, v1.source_id),
+        after,
+        "old version kept as evidence"
+    );
 
     // A delete retires the chunks it removes.
     let latest = chunk_rows(c, v2.source_id);
     let identity: String = c
-        .query_row("SELECT identity FROM source WHERE id = ?1", [v2.source_id], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT identity FROM source WHERE id = ?1",
+            [v2.source_id],
+            |r| r.get(0),
+        )
         .unwrap();
     let deleted = rr_core::store::delete::delete_source(c, "personal", &identity).unwrap();
     assert!(deleted.found);
