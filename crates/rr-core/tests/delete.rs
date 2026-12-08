@@ -38,6 +38,7 @@ impl Encoder for Fake {
 
 fn config(sqlite_copy: bool, models: &Path) -> Config {
     let mut c = Config::default();
+    c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.dir = Some(models.to_string_lossy().into_owned());
     c.models.download = false;
     c.chunking.max_chars = 120;
@@ -530,6 +531,7 @@ fn deleting_without_an_embedder_purges_the_vector_files_too() {
         drop(eng);
 
         let mut c = Config::default();
+        c.models.reranker = None; // default `cargo test` loads no real model (#25)
         c.models.embedder = None;
         let mut eng = Engine::open(dir.path(), c).unwrap();
         assert!(eng.delete("personal", "a").unwrap());
@@ -567,6 +569,7 @@ fn victim_chunks_n(conn: &Connection) -> i64 {
 fn a_source_without_chunks_is_still_scrubbed() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Config::default();
+    c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.embedder = None;
     let mut eng = Engine::open(dir.path(), c).unwrap();
     let marker = word("empty", 0);

@@ -9,14 +9,17 @@
 mod catalogue;
 mod embedder;
 mod fetch;
+mod lazy;
+mod reranker;
 
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub use catalogue::{CATALOGUE, embedder_spec};
+pub use catalogue::{CATALOGUE, embedder_spec, reranker_spec};
 pub use embedder::{Embedder, EmbedderOptions, Input};
 pub use fetch::{download, ensure, install_from, is_installed, verify};
+pub use reranker::{PairScorer, Reranker};
 
 use crate::error::Result;
 

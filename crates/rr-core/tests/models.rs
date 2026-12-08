@@ -283,7 +283,22 @@ fn engine_registers_its_embedder_without_loading_it() {
     let n: i64 = eng
         .store()
         .conn()
-        .query_row("SELECT count(*) FROM model", [], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM model WHERE kind = 'embedder'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    // The default reranker is registered too, and also not loaded.
+    let n: i64 = eng
+        .store()
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM model WHERE kind = 'reranker' AND name = 'ms-minilm'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(n, 1);
 }
@@ -493,4 +508,76 @@ fn idle_ram_with_models_loaded_and_unloaded() {
             after - before
         );
     }
+}
+
+// --- Real rerankers (#25). Fetched once into the user's models directory (`RR_MODELS_DIR`). ---
+
+fn reranker(name: &str, idle: Option<Duration>) -> models::Reranker {
+    // Tests run in parallel: install once, under a lock, so two never write the same files.
+    static FETCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let spec = models::reranker_spec(name).unwrap();
+    {
+        let _g = FETCH.lock().unwrap_or_else(|p| p.into_inner());
+        models::ensure(spec, &models::models_dir(None), true).unwrap();
+    }
+    models::Reranker::new(
+        spec,
+        models::EmbedderOptions {
+            models_dir: models::models_dir(None),
+            allow_download: true,
+            threads: 0,
+            idle_unload: idle,
+        },
+    )
+}
+
+#[test]
+#[ignore = "downloads the ms-marco reranker; run with --release"]
+fn real_reranker_orders_relevant_first() {
+    let query = "Where did Caroline move from four years ago?";
+    let passages = [
+        "We need to buy milk, eggs and bread before the weekend.",
+        "Caroline said she moved here from Sweden four years ago.",
+        "The match ended two all after extra time.",
+    ];
+    for name in ["ms-minilm", "ms-minilm-fp32"] {
+        let r = reranker(name, None);
+        let s = r.score(query, &passages).unwrap();
+        assert_eq!(s.len(), 3, "{name}");
+        assert!(s[1] > s[0] && s[1] > s[2], "{name}: {s:?}");
+        // Scoring one pair alone gives the same logit, up to padding and (int8) dynamic
+        // quantisation, which depends on the batch.
+        let one = r.score(query, &passages[1..2]).unwrap();
+        assert!(
+            (one[0] - s[1]).abs() <= 0.02 * s[1].abs().max(1.0),
+            "{name}: {one:?} vs {s:?}"
+        );
+        assert!(r.score(query, &[]).unwrap().is_empty());
+    }
+}
+
+#[test]
+#[ignore = "downloads the ms-marco reranker; run with --release"]
+fn real_reranker_unloads_after_idle() {
+    let rss = || memory_stats::memory_stats().unwrap().physical_mem as f64 / 1048576.0;
+    let idle = Duration::from_millis(300);
+    let r = reranker("ms-minilm", Some(idle));
+    let before = rss(); // the helper installed the files; nothing is loaded yet
+    let t = Instant::now();
+    r.load().unwrap();
+    let load_time = t.elapsed();
+    let loaded = rss();
+    assert!(r.is_loaded());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while r.is_loaded() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!r.is_loaded(), "idle unload did not happen");
+    r.score("q", &["p"]).unwrap();
+    assert!(r.is_loaded());
+    assert_eq!(r.loads(), 2);
+    eprintln!(
+        "ms-minilm: load {load_time:?}, RSS {before:.0} -> {loaded:.0} MiB (+{:.0})",
+        loaded - before
+    );
 }

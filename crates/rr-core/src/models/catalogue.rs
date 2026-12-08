@@ -22,6 +22,19 @@ const BGE_TOKENIZER_CONFIG: FileSpec = FileSpec {
     size: 1_242,
 };
 
+const MS_MINILM_REPO: &str = "Xenova/ms-marco-MiniLM-L-6-v2";
+const MS_MINILM_REVISION: &str = "a09144355adeed5f58c8ed011d209bf8ee5a1fec";
+const MS_MINILM_CONFIG: FileSpec = FileSpec {
+    path: "config.json",
+    sha256: "d827779a72d27ae68cf878a6fc2e954542663fe21ca515d9f4783fc96be2d37e",
+    size: 824,
+};
+const MS_MINILM_SPECIAL_TOKENS: FileSpec = FileSpec {
+    path: "special_tokens_map.json",
+    sha256: "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3",
+    size: 125,
+};
+
 /// Every catalogued model.
 pub const CATALOGUE: &[ModelSpec] = &[
     ModelSpec {
@@ -110,6 +123,52 @@ pub const CATALOGUE: &[ModelSpec] = &[
         query_prefix: "",
         passage_prefix: "",
     },
+    // Cross-encoder rerankers (`kind: "reranker"`): `dim` is the single relevance logit, and
+    // `pooling` is unused. The tokenizer files are byte-identical to the BGE ones.
+    ModelSpec {
+        name: "ms-minilm",
+        kind: "reranker",
+        repo: MS_MINILM_REPO,
+        revision: MS_MINILM_REVISION,
+        files: &[
+            MS_MINILM_CONFIG,
+            FileSpec {
+                path: "onnx/model_quantized.onnx",
+                sha256: "e9d8ebf845c413e981c175bfe49a3bfa9b3dcce2a3ba54875ee5df5a58639fbe",
+                size: 23_143_499,
+            },
+            MS_MINILM_SPECIAL_TOKENS,
+            BGE_TOKENIZER,
+            BGE_TOKENIZER_CONFIG,
+        ],
+        onnx: "onnx/model_quantized.onnx",
+        dim: 1,
+        pooling: Pooling::Cls,
+        query_prefix: "",
+        passage_prefix: "",
+    },
+    ModelSpec {
+        name: "ms-minilm-fp32",
+        kind: "reranker",
+        repo: MS_MINILM_REPO,
+        revision: MS_MINILM_REVISION,
+        files: &[
+            MS_MINILM_CONFIG,
+            FileSpec {
+                path: "onnx/model.onnx",
+                sha256: "c623d0bcb99f4622beb413eaef00cfbe5db20df9f1dd982da4b4f26022881870",
+                size: 90_992_115,
+            },
+            MS_MINILM_SPECIAL_TOKENS,
+            BGE_TOKENIZER,
+            BGE_TOKENIZER_CONFIG,
+        ],
+        onnx: "onnx/model.onnx",
+        dim: 1,
+        pooling: Pooling::Cls,
+        query_prefix: "",
+        passage_prefix: "",
+    },
 ];
 
 /// The catalogued embedder called `name`.
@@ -117,4 +176,43 @@ pub fn embedder_spec(name: &str) -> Option<&'static ModelSpec> {
     CATALOGUE
         .iter()
         .find(|m| m.kind == "embedder" && m.name == name)
+}
+
+/// The catalogued reranker (cross-encoder) called `name`.
+pub fn reranker_spec(name: &str) -> Option<&'static ModelSpec> {
+    CATALOGUE
+        .iter()
+        .find(|m| m.kind == "reranker" && m.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reranker_spec_finds_catalogued_and_rejects_unknown() {
+        for name in ["ms-minilm", "ms-minilm-fp32"] {
+            let spec = reranker_spec(name).expect("catalogued");
+            assert_eq!(spec.kind, "reranker");
+            assert_eq!(spec.dim, 1);
+            assert!(spec.files.iter().any(|f| f.path == spec.onnx));
+            assert!(
+                spec.files
+                    .iter()
+                    .all(|f| f.sha256.len() == 64 && f.size > 0)
+            );
+        }
+        assert_eq!(
+            reranker_spec("ms-minilm").unwrap().onnx,
+            "onnx/model_quantized.onnx"
+        );
+        assert_eq!(
+            reranker_spec("ms-minilm-fp32").unwrap().onnx,
+            "onnx/model.onnx"
+        );
+        assert!(reranker_spec("nope").is_none());
+        // Kinds don't cross: an embedder is not a reranker and vice versa.
+        assert!(reranker_spec("bge-small").is_none());
+        assert!(embedder_spec("ms-minilm").is_none());
+    }
 }

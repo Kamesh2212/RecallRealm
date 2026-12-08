@@ -20,8 +20,8 @@ pub mod retrieval;
 pub mod store;
 pub mod vectors;
 
-pub use config::Config;
-pub use engine::{BuildProgress, Document, EmbedderStatus, Engine, Hit};
+pub use config::{Config, Profile};
+pub use engine::{BuildProgress, Document, EmbedderStatus, Engine, Hit, SearchOptions};
 pub use error::{Error, Result};
 pub use filter::{SearchFilter, TimeRange};
 

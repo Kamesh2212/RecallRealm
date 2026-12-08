@@ -9,6 +9,10 @@ Spec syntax (for --system):  recallrealm:key=value,key=value
   pool=50           retrieval.pool: sources each list keeps before fusion
   rrf_k=60          retrieval.rrf_k
   agg=max           retrieval.aggregation (max | top2)
+  rerank=ms-minilm  models.reranker (`none`: no reranker)
+  depth=20          retrieval.rerank_depth: fused sources the reranker rescores (0: off)
+  maxtok=0          retrieval.rerank_max_tokens: tokens per reranked pair (0: model maximum)
+  profile=quality   retrieval.profile (quality | fast; fast skips the reranker)
 
 Keys left out keep the engine's defaults. `recallrealm` is imported only when a run opens the
 system, so the harness and its tests work without the binding installed.
@@ -48,6 +52,16 @@ def parse_spec(spec: str) -> dict:
             if value not in ("max", "top2"):
                 raise SystemExit(f"recallrealm: agg must be max or top2, not {value!r}")
             put("retrieval", "aggregation", value)
+        elif key == "rerank":
+            put("models", "reranker", None if value == "none" else value)
+        elif key == "depth":
+            put("retrieval", "rerank_depth", int(value))
+        elif key == "maxtok":
+            put("retrieval", "rerank_max_tokens", int(value))
+        elif key == "profile":
+            if value not in ("quality", "fast"):
+                raise SystemExit(f"recallrealm: profile must be quality or fast, not {value!r}")
+            put("retrieval", "profile", value)
         else:
             raise SystemExit(f"recallrealm: unknown option {key!r}")
     return cfg
