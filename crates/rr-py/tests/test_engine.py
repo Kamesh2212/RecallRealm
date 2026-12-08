@@ -60,6 +60,28 @@ def test_run_jobs_then_search_finds_the_matching_doc(tmp_path):
         assert e.search("personal", "ripe tomatoes", 1) == ["garden"]
 
 
+def test_search_time_windows(tmp_path):
+    jan4 = 1_767_225_600_000 + 3 * 86_400_000  # 2026-01-04T00:00:00Z, unix ms
+    text = "the copper falcon over the tundra"
+    with recallrealm.Engine(str(tmp_path), NO_MODEL) as e:
+        docs = [
+            {"id": i, "text": text, "time": t, "parts": [text], "speakers": ["user"]}
+            for i, t in [
+                ("jan3", "2026-01-03T12:00:00Z"),
+                ("jan5", "2026-01-05T12:00:00Z"),
+                ("undated", ""),
+            ]
+        ]
+        e.ingest("p", docs)
+        while e.run_jobs() > 0:
+            pass
+        assert sorted(e.search("p", text, 5)) == ["jan3", "jan5", "undated"]
+        assert e.search("p", text, 5, event_to=jan4) == ["jan3"]
+        assert e.search("p", text, 5, "", event_from=jan4) == ["jan5"]
+        assert e.search("p", text, 5, recorded_to=0) == []
+        assert sorted(e.search("p", text, 5, recorded_from=0)) == ["jan3", "jan5", "undated"]
+
+
 def test_second_open_fails_clearly(tmp_path):
     first = recallrealm.Engine(str(tmp_path))
     with pytest.raises(recallrealm.StoreLocked, match="in use by another RecallRealm engine"):
