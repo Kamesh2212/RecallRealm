@@ -199,8 +199,15 @@ pub struct Retrieval {
     pub rerank_max_tokens: usize,
     /// Default retrieval profile; a search can override it ([`crate::engine::SearchOptions`]).
     pub profile: Profile,
-    /// Token budget for packed results (issue #26).
+    /// Token budget of [`crate::engine::Engine::pack`] when the call sets none; a passage's
+    /// tokens are `ceil(chars / 4)`.
     pub budget_tokens: usize,
+    /// MMR trade-off when packing: `λ·relevance − (1−λ)·similarity`. 1 is relevance order.
+    pub mmr_lambda: f32,
+    /// Merge overlapping or adjacent chunks of one source into one packed passage.
+    pub merge_spans: bool,
+    /// How many of the most relevant chunks packing chooses from.
+    pub pack_candidates: usize,
 }
 
 impl Default for Chunking {
@@ -239,6 +246,9 @@ impl Default for Retrieval {
             rerank_max_tokens: 256,
             profile: Profile::Quality,
             budget_tokens: 2000,
+            mmr_lambda: 0.7,
+            merge_spans: true,
+            pack_candidates: 200,
         }
     }
 }

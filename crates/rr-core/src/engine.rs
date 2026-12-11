@@ -88,6 +88,17 @@ pub struct BuildProgress {
     pub total: usize,
 }
 
+/// A search's final hits and what produced them.
+#[derive(Debug, Default)]
+#[allow(dead_code)] // read by `pack`
+struct Ranked {
+    hits: Vec<Hit>,
+    vec_hits: Candidates,
+    bm25_hits: Candidates,
+    /// Source identity of every chunk in the two lists.
+    source_of: HashMap<i64, String>,
+}
+
 /// One model's embedder and vectors.
 #[derive(Debug)]
 struct Slot {
@@ -651,16 +662,35 @@ impl Engine {
         scorer: Option<&dyn PairScorer>,
         encode: impl FnOnce(&str) -> Result<Vec<f32>>,
     ) -> Result<Vec<Hit>> {
+        self.ranked(
+            namespace, query, k, query_time, filter, profile, scorer, encode,
+        )
+        .map(|r| r.hits)
+    }
+
+    /// The final hit list of a search, with the candidate lists it came from.
+    #[allow(clippy::too_many_arguments)]
+    fn ranked(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+        filter: &SearchFilter,
+        profile: Option<Profile>,
+        scorer: Option<&dyn PairScorer>,
+        encode: impl FnOnce(&str) -> Result<Vec<f32>>,
+    ) -> Result<Ranked> {
         // Relative dates in `query_time` are routing, not filtering: not used yet.
         let _ = query_time;
         if k == 0 {
             Namespace::new(namespace)?;
-            return Ok(Vec::new());
+            return Ok(Ranked::default());
         }
         let r = &self.config.retrieval;
         let (vec_hits, bm25_hits) = self.lists(namespace, query, filter, encode)?;
         if vec_hits.is_empty() && bm25_hits.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Ranked::default());
         }
         let rowids: Vec<i64> = vec_hits
             .iter()
@@ -685,7 +715,7 @@ impl Engine {
         let scorer =
             scorer.filter(|_| depth > 0 && profile.unwrap_or(r.profile) == Profile::Quality);
         let Some(scorer) = scorer else {
-            return Ok(fused
+            let hits = fused
                 .into_iter()
                 .take(k)
                 .map(|(source, score)| Hit {
@@ -693,7 +723,13 @@ impl Engine {
                     score,
                     rerank: None,
                 })
-                .collect());
+                .collect();
+            return Ok(Ranked {
+                hits,
+                vec_hits,
+                bm25_hits,
+                source_of,
+            });
         };
         // The chunk lists are best first, so the first chunk seen of a source is its best: in
         // the vector list if it is there, else in the BM25 list (the harness's rule).
@@ -736,7 +772,12 @@ impl Engine {
                 rerank: scores.get(i).copied(),
             });
         }
-        Ok(hits)
+        Ok(Ranked {
+            hits,
+            vec_hits,
+            bm25_hits,
+            source_of,
+        })
     }
 
     /// The stored text of each chunk in `rowids`, by rowid; chunks that no longer exist are

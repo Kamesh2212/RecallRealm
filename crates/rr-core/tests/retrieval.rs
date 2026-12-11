@@ -446,6 +446,19 @@ fn chunk_rows(eng: &Engine, rowids: &[i64]) -> HashMap<i64, (String, String)> {
 }
 
 #[test]
+fn search_unchanged_by_pack_refactor() {
+    let f = three_docs(|_| {});
+    let got: Vec<(String, f32)> = search(&f.eng, "personal", "the garden boat", 10)
+        .into_iter()
+        .map(|h| (h.source, h.score))
+        .collect();
+    assert_eq!(
+        format!("{got:?}"),
+        r#"[("c", 0.032786883), ("a", 0.032258064), ("b", 0.015873017)]"#
+    );
+}
+
+#[test]
 fn rerank_passage_is_best_vector_chunk_else_bm25() {
     // Several short turns per source, one chunk each: a source has several candidate chunks.
     let turns = |id: &str, parts: &[&str]| Document {
