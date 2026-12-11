@@ -22,7 +22,10 @@ pub mod store;
 pub mod vectors;
 
 pub use config::{Config, Profile};
-pub use engine::{BuildProgress, Document, EmbedderStatus, Engine, Hit, SearchOptions};
+pub use engine::{
+    BuildProgress, Document, EmbedderStatus, Engine, Hit, PackOptions, Packed, Passage,
+    SearchOptions,
+};
 pub use error::{Error, Result};
 pub use filter::{SearchFilter, TimeRange};
 

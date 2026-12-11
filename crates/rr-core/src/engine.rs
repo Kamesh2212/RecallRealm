@@ -20,6 +20,7 @@ use crate::filter::{ChunkMeta, SearchFilter};
 use crate::id::Namespace;
 use crate::models::{self, Embedder, EmbedderOptions, PairScorer, Reranker};
 use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
+use crate::pack;
 use crate::redact;
 use crate::retrieval;
 use crate::store::Store;
@@ -68,6 +69,43 @@ pub struct SearchOptions {
     pub profile: Option<Profile>,
 }
 
+/// Options for [`Engine::pack`].
+#[derive(Debug, Clone, Default)]
+pub struct PackOptions {
+    /// Filter and profile of the underlying search.
+    pub search: SearchOptions,
+    /// Most tokens the passages may take together; `None` uses `retrieval.budget_tokens`.
+    pub budget_tokens: Option<usize>,
+}
+
+/// Evidence packed into a token budget (design §8.2 step 6).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Packed {
+    /// In the order their first chunk was selected.
+    pub passages: Vec<Passage>,
+    /// Sum of the passages' tokens.
+    pub tokens: usize,
+}
+
+/// A verbatim stretch of one source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Passage {
+    /// Identity of the source.
+    pub source: String,
+    /// Byte offset of the passage in the source's normalised text.
+    pub start: usize,
+    /// End byte offset (exclusive).
+    pub end: usize,
+    /// The source's normalised text in `start..end`.
+    pub text: String,
+    /// `ceil(chars / 4)` of `text` ([`crate::pack::estimate_tokens`]).
+    pub tokens: usize,
+    /// Relevance of the passage's best chunk (not comparable with [`Hit::score`]).
+    pub score: f32,
+    /// The cross-encoder's score of the source, as in [`Hit::rerank`].
+    pub rerank: Option<f32>,
+}
+
 /// Where a model change stands (#22).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmbedderStatus {
@@ -90,7 +128,6 @@ pub struct BuildProgress {
 
 /// A search's final hits and what produced them.
 #[derive(Debug, Default)]
-#[allow(dead_code)] // read by `pack`
 struct Ranked {
     hits: Vec<Hit>,
     vec_hits: Candidates,
@@ -648,6 +685,190 @@ impl Engine {
             Some(scorer),
             |q| Ok(encoder.encode(&[q])?.pop().expect("one input")),
         )
+    }
+
+    /// The best verbatim evidence for `query` that fits the token budget: chunks of the top
+    /// `retrieval.pool` sources of a search, chosen by MMR (`retrieval.mmr_lambda`), with
+    /// overlapping or adjacent chunks of one source merged (`retrieval.merge_spans`). A chunk
+    /// is never cut; if none fits, there are no passages.
+    pub fn pack(
+        &self,
+        namespace: &str,
+        query: &str,
+        query_time: &str,
+        opts: &PackOptions,
+    ) -> Result<Packed> {
+        self.pack_by(
+            namespace,
+            query,
+            query_time,
+            opts,
+            self.reranker.as_ref().map(|r| r as &dyn PairScorer),
+            |q| self.query_vector(q),
+        )
+    }
+
+    /// [`Engine::pack`] with query vectors from `encoder` and `scorer` in place of the
+    /// configured reranker (`None` does not rerank). For tests.
+    #[doc(hidden)]
+    pub fn pack_with(
+        &self,
+        namespace: &str,
+        query: &str,
+        query_time: &str,
+        opts: &PackOptions,
+        encoder: &dyn Encoder,
+        scorer: Option<&dyn PairScorer>,
+    ) -> Result<Packed> {
+        self.pack_by(namespace, query, query_time, opts, scorer, |q| {
+            Ok(encoder.encode(&[q])?.pop().expect("one input"))
+        })
+    }
+
+    fn pack_by(
+        &self,
+        namespace: &str,
+        query: &str,
+        query_time: &str,
+        opts: &PackOptions,
+        scorer: Option<&dyn PairScorer>,
+        encode: impl FnOnce(&str) -> Result<Vec<f32>>,
+    ) -> Result<Packed> {
+        let r = &self.config.retrieval;
+        let found = self.ranked(
+            namespace,
+            query,
+            r.pool,
+            query_time,
+            &opts.search.filter,
+            opts.search.profile,
+            scorer,
+            encode,
+        )?;
+        let budget = opts.budget_tokens.unwrap_or(r.budget_tokens);
+        let rerank_of: HashMap<&str, Option<f32>> = found
+            .hits
+            .iter()
+            .map(|h| (h.source.as_str(), h.rerank))
+            .collect();
+        let source_rank: HashMap<&str, usize> = found
+            .hits
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (h.source.as_str(), i))
+            .collect();
+
+        // rel = RRF of the source's rank in the hit list and the chunk's rank in the fused
+        // chunk lists.
+        let rowids = |hits: &Candidates| hits.iter().map(|&(id, _)| id).collect::<Vec<i64>>();
+        let chunk_lists = [
+            (r.w_vector, rowids(&found.vec_hits)),
+            (r.w_bm25, rowids(&found.bm25_hits)),
+        ];
+        let reciprocal = |rank: usize| 1.0 / (r.rrf_k + rank as f32);
+        let mut rel: Vec<(i64, f32)> = retrieval::fuse(&chunk_lists, r.rrf_k)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(crank, (rowid, _))| {
+                let srank = *source_rank.get(found.source_of.get(&rowid)?.as_str())?;
+                Some((rowid, reciprocal(srank) + reciprocal(crank)))
+            })
+            .collect();
+        // Stable sort: equal relevance keeps the chunk-list order.
+        rel.sort_by(|a, b| b.1.total_cmp(&a.1));
+        rel.truncate(r.pack_candidates);
+
+        let cands = self.pack_cands(&rel)?;
+        let mut members: Vec<usize> = pack::select(&cands, budget, r.mmr_lambda, r.merge_spans)
+            .iter()
+            .flat_map(|p| p.members.iter().copied())
+            .collect();
+        let conn = self.store.conn();
+        loop {
+            let mut passages = Vec::new();
+            for group in pack::group(&cands, &members, r.merge_spans) {
+                let first = &cands[group.members[0]];
+                let text = crate::store::text::read_range(
+                    conn,
+                    first.source_ix,
+                    group.start,
+                    group.end,
+                    &Dictionary::None,
+                )?;
+                let source = &found.source_of[&first.rowid];
+                passages.push(Passage {
+                    source: source.clone(),
+                    start: group.start,
+                    end: group.end,
+                    tokens: pack::estimate_tokens(&text),
+                    text,
+                    score: group
+                        .members
+                        .iter()
+                        .map(|&c| cands[c].rel)
+                        .fold(0.0, f32::max),
+                    rerank: rerank_of.get(source.as_str()).copied().flatten(),
+                });
+            }
+            let tokens = passages.iter().map(|p| p.tokens).sum();
+            // Selection counts a gap between merged chunks in bytes, so the real text is
+            // never longer than estimated; should that ever fail, drop the weakest chunk.
+            debug_assert!(
+                tokens <= budget,
+                "{tokens} tokens over a budget of {budget}"
+            );
+            if tokens <= budget {
+                return Ok(Packed { passages, tokens });
+            }
+            let weakest = (0..members.len())
+                .min_by(|&a, &b| cands[members[a]].rel.total_cmp(&cands[members[b]].rel))
+                .expect("over budget means a member");
+            members.remove(weakest);
+        }
+    }
+
+    /// The chunks of `rel` as packing candidates, in the same order; chunks that no longer
+    /// exist are left out.
+    fn pack_cands(&self, rel: &[(i64, f32)]) -> Result<Vec<pack::Cand>> {
+        const BATCH: usize = 900;
+        let rowids: Vec<i64> = rel.iter().map(|&(id, _)| id).collect();
+        let mut texts = self.chunk_texts(&rowids)?;
+        let conn = self.store.conn();
+        let mut spans = HashMap::with_capacity(rowids.len());
+        for batch in rowids.chunks(BATCH) {
+            let marks = vec!["?"; batch.len()].join(",");
+            let sql = format!(
+                "SELECT c.rowid, c.source_id, c.start, c.\"end\", a.seq, b.seq FROM chunk c \
+                 JOIN span a ON a.rowid = c.span_first JOIN span b ON b.rowid = c.span_last \
+                 WHERE c.rowid IN ({marks})"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(batch), |r| {
+                let place: (i64, i64, i64, i64, i64) =
+                    (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
+                Ok((r.get::<_, i64>(0)?, place))
+            })?;
+            for row in rows {
+                let (rowid, place) = row?;
+                spans.insert(rowid, place);
+            }
+        }
+        Ok(rel
+            .iter()
+            .filter_map(|&(rowid, rel)| {
+                let (source_ix, start, end, span_first_seq, span_last_seq) = *spans.get(&rowid)?;
+                Some(pack::Cand {
+                    rowid,
+                    source_ix,
+                    span_first_seq,
+                    span_last_seq,
+                    start: start as usize,
+                    end: end as usize,
+                    text: texts.remove(&rowid)?,
+                    rel,
+                })
+            })
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
