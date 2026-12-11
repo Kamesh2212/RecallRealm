@@ -15,6 +15,7 @@ pub mod jobs;
 pub mod keyword;
 pub mod models;
 pub mod normalise;
+pub mod pack;
 pub mod redact;
 pub mod retrieval;
 pub mod store;
