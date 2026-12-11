@@ -216,6 +216,17 @@ mod tests {
         assert_eq!(estimate_tokens("ééééé"), 2);
     }
 
+    /// rrbench's `test_estimate_tokens_matches_rust` reads the same file.
+    #[test]
+    fn estimate_tokens_matches_rrbench() {
+        let fixture = include_str!("../../../bench/tests/fixtures/estimate_tokens.json");
+        let cases: Vec<(String, usize)> = serde_json::from_str(fixture).unwrap();
+        assert!(cases.len() > 5);
+        for (text, tokens) in cases {
+            assert_eq!(estimate_tokens(&text), tokens, "{text:?}");
+        }
+    }
+
     #[test]
     fn jaccard_of_word_sets() {
         assert_eq!(jaccard("The cat.", "the CAT"), 1.0);

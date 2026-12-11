@@ -16,8 +16,12 @@ import os
 import time
 from pathlib import Path
 
+from rrbench.budget import truncate
 from rrbench.datasets import Doc
 from rrbench.systems.base import MemorySystem
+
+#: Drawers fetched for packing; 8000 tokens are about 40 of them.
+PACK_DRAWERS = 200
 
 
 class MemPalaceSystem(MemorySystem):
@@ -85,6 +89,19 @@ class MemPalaceSystem(MemorySystem):
         if res.get("error"):
             self.cost.notes["errors"] = self.cost.notes.get("errors", 0) + 1
         return out
+
+    def pack(self, query: str, budget: int, query_time: str = "") -> list[tuple[str, str]]:
+        """Its drawers' own text in rank order, truncated to the budget."""
+        from mempalace.searcher import search_memories
+
+        res = search_memories(query, self.palace, n_results=PACK_DRAWERS)
+        if res.get("error"):
+            self.cost.notes["errors"] = self.cost.notes.get("errors", 0) + 1
+        items = []
+        for hit in res.get("results", []):
+            src = hit.get("source_file") or (hit.get("metadata") or {}).get("source_file")
+            items.append((src, hit["text"]))
+        return truncate(items, budget)
 
     def close(self) -> None:
         self.col = None

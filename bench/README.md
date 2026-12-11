@@ -39,6 +39,12 @@ engine changes. Options:
 `rerank` (`none` turns the default `ms-minilm` reranker off), `depth`, `maxtok`, `profile` (`quality|fast`);
 see `rrbench/systems/recallrealm_sys.py`. The binding is imported only when such a run starts.
 
+**Budget track** (`--track budget --budgets 1000,2000,4000,8000`, session granularity): how much
+turn-level gold evidence is inside each system's context at a token budget (`ev_recall@B`,
+`ev_cov@B`; tokens are `ceil(chars/4)`). `recallrealm:` packs with `Engine.pack`;
+`recallrealm:pack=topk` and `mempalace` truncate their ranked results. Compare runs with
+`rrbench-compare --metric ev_recall@2000`. Packing options: `mmr`, `merge`, `pack`.
+
 No LLM is used anywhere in the harness: RecallRealm is LLM-free, and so is the system it competes
 with (MemPalace). LLM-based memory systems (Mem0, Zep/Graphiti, Letta) are out of scope; their
 adapters were removed after one measurement round (see FINDINGS.md).
