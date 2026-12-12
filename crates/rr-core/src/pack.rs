@@ -127,12 +127,24 @@ pub fn group(cands: &[Cand], members: &[usize], merge: bool) -> Vec<Selected> {
 }
 
 /// Fills `budget` tokens by maximal marginal relevance: each step takes the candidate with the
-/// highest `λ·rel/rel_max − (1−λ)·max_sim` among those that still fit (a chunk is never cut).
+/// highest `λ·rel' − (1−λ)·max_sim` among those that still fit (a chunk is never cut). `rel'`
+/// is `rel` min-max scaled over the candidates: RRF scores are too close together to weigh
+/// against similarity as they are.
 /// While `λ < 1`, a candidate identical in words to a selected one (similarity 1) is dropped.
 pub fn select(cands: &[Cand], budget: usize, lambda: f32, merge: bool) -> Vec<Selected> {
     let lambda = lambda.clamp(0.0, 1.0);
-    let rel_max = cands.iter().map(|c| c.rel).fold(0.0f32, f32::max);
-    let rel_max = if rel_max > 0.0 { rel_max } else { 1.0 };
+    let rel_max = cands
+        .iter()
+        .map(|c| c.rel)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let rel_min = cands.iter().map(|c| c.rel).fold(f32::INFINITY, f32::min);
+    let scaled = |rel: f32| {
+        if rel_max > rel_min {
+            (rel - rel_min) / (rel_max - rel_min)
+        } else {
+            1.0
+        }
+    };
     let sets: Vec<HashSet<String>> = cands.iter().map(|c| words(&c.text)).collect();
     let mut max_sim = vec![0.0f32; cands.len()];
     let mut open = vec![true; cands.len()];
@@ -147,7 +159,7 @@ pub fn select(cands: &[Cand], budget: usize, lambda: f32, merge: bool) -> Vec<Se
             if !open[i] {
                 continue;
             }
-            let mmr = lambda * cand.rel / rel_max - (1.0 - lambda) * max_sim[i];
+            let mmr = lambda * scaled(cand.rel) - (1.0 - lambda) * max_sim[i];
             if best.is_some_and(|(_, b, ..)| mmr <= b) {
                 continue;
             }
@@ -295,8 +307,21 @@ mod tests {
             cand(1, 0, 0, "red boat painted today", 1.0),
             cand(2, 0, 0, "red boat painted yesterday", 0.95),
             cand(3, 0, 0, "budget meeting thursday", 0.8),
+            cand(4, 0, 0, "unrelated filler", 0.0),
         ];
-        assert_eq!(order(&select(&cands, 100, 0.7, true)), [0, 2, 1]);
+        assert_eq!(order(&select(&cands, 100, 0.7, true)), [0, 2, 1, 3]);
+    }
+
+    #[test]
+    fn select_keeps_a_higher_rank_over_a_far_lower_novel_chunk() {
+        // RRF-sized scores: ranks 0, 1, 10 and 40 with k = 60.
+        let cands = [
+            cand(1, 0, 0, "flight to Oslo booked", 1.0 / 60.0),
+            cand(2, 0, 0, "hotel in Oslo booked", 1.0 / 61.0),
+            cand(3, 0, 0, "basil needs more water", 1.0 / 70.0),
+            cand(4, 0, 0, "the cat sleeps", 1.0 / 100.0),
+        ];
+        assert_eq!(order(&select(&cands, 100, 0.7, true)), [0, 1, 2, 3]);
     }
 
     #[test]
