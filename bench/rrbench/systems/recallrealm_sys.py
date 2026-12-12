@@ -13,6 +13,10 @@ Spec syntax (for --system):  recallrealm:key=value,key=value
   depth=20          retrieval.rerank_depth: fused sources the reranker rescores (0: off)
   maxtok=0          retrieval.rerank_max_tokens: tokens per reranked pair (0: model maximum)
   profile=quality   retrieval.profile (quality | fast; fast skips the reranker)
+  mmr=0.7           retrieval.mmr_lambda: packing's relevance/novelty trade-off (1: no MMR)
+  merge=1           retrieval.merge_spans (0 | 1)
+  pack=engine       the budget track's context: `engine` (Engine.pack) or `topk` (plain
+                    top-k of `search`, truncated)
 
 Keys left out keep the engine's defaults. `recallrealm` is imported only when a run opens the
 system, so the harness and its tests work without the binding installed.
@@ -62,6 +66,16 @@ def parse_spec(spec: str) -> dict:
             if value not in ("quality", "fast"):
                 raise SystemExit(f"recallrealm: profile must be quality or fast, not {value!r}")
             put("retrieval", "profile", value)
+        elif key == "mmr":
+            put("retrieval", "mmr_lambda", float(value))
+        elif key == "merge":
+            if value not in ("0", "1"):
+                raise SystemExit(f"recallrealm: merge must be 0 or 1, not {value!r}")
+            put("retrieval", "merge_spans", value == "1")
+        elif key == "pack":
+            # How the adapter packs, not an engine setting.
+            if value not in ("engine", "topk"):
+                raise SystemExit(f"recallrealm: pack must be engine or topk, not {value!r}")
         else:
             raise SystemExit(f"recallrealm: unknown option {key!r}")
     return cfg
@@ -72,6 +86,7 @@ class RecallRealmSystem(MemorySystem):
         super().__init__()
         self.spec = spec
         self.overrides = parse_spec(spec)
+        self.top_k = "pack=topk" in spec.split(",")
         self.name = name or f"recallrealm[{spec}]"
         self.engine = None
         self._config: dict | None = None
@@ -97,6 +112,12 @@ class RecallRealmSystem(MemorySystem):
 
     def search(self, query: str, k: int, query_time: str = "") -> list[str]:
         return self.engine.search(NAMESPACE, query, k, query_time)
+
+    def pack(self, query: str, budget: int, query_time: str = "") -> list[tuple[str, str]]:
+        if self.top_k:
+            return super().pack(query, budget, query_time)
+        passages = self.engine.pack(NAMESPACE, query, budget, query_time)
+        return [(p["source"], p["text"]) for p in passages]
 
     def close(self) -> None:
         if self.engine is not None:

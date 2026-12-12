@@ -73,6 +73,19 @@ fn document(obj: &Bound<'_, PyAny>) -> PyResult<Document> {
     })
 }
 
+fn parse_profile(profile: Option<&str>) -> PyResult<Option<rr_core::Profile>> {
+    Ok(match profile {
+        None => None,
+        Some("quality") => Some(rr_core::Profile::Quality),
+        Some("fast") => Some(rr_core::Profile::Fast),
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "profile must be \"quality\" or \"fast\", not {other:?}"
+            )));
+        }
+    })
+}
+
 /// An engine over one store directory. Holds the store lock until `close()` or the end of a
 /// `with` block.
 #[pyclass(name = "Engine", module = "recallrealm")]
@@ -148,16 +161,7 @@ impl PyEngine {
         event_to: Option<i64>,
         profile: Option<&str>,
     ) -> PyResult<Vec<String>> {
-        let profile = match profile {
-            None => None,
-            Some("quality") => Some(rr_core::Profile::Quality),
-            Some("fast") => Some(rr_core::Profile::Fast),
-            Some(other) => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "profile must be \"quality\" or \"fast\", not {other:?}"
-                )));
-            }
-        };
+        let profile = parse_profile(profile)?;
         let filter = rr_core::SearchFilter {
             recorded: rr_core::TimeRange {
                 from: recorded_from,
@@ -171,6 +175,45 @@ impl PyEngine {
         let opts = rr_core::SearchOptions { filter, profile };
         self.with(|e| e.search_opts(namespace, query, k, query_time, &opts))
             .map(|hits| hits.into_iter().map(|h| h.source).collect())
+    }
+
+    /// The best verbatim evidence for `query` within `budget_tokens` (`None` uses
+    /// `retrieval.budget_tokens`): a list of passages, each a dict with `source`, `start` and
+    /// `end` (byte offsets in the source's normalised text), `text`, `tokens`
+    /// (`ceil(chars / 4)`), `score` and `rerank` (`None` if not reranked).
+    #[pyo3(signature = (namespace, query, budget_tokens=None, query_time="", profile=None))]
+    fn pack<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+        query: &str,
+        budget_tokens: Option<usize>,
+        query_time: &str,
+        profile: Option<&str>,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let opts = rr_core::PackOptions {
+            search: rr_core::SearchOptions {
+                profile: parse_profile(profile)?,
+                ..Default::default()
+            },
+            budget_tokens,
+        };
+        let packed = self.with(|e| e.pack(namespace, query, query_time, &opts))?;
+        packed
+            .passages
+            .into_iter()
+            .map(|p| {
+                let d = PyDict::new(py);
+                d.set_item("source", p.source)?;
+                d.set_item("start", p.start)?;
+                d.set_item("end", p.end)?;
+                d.set_item("text", p.text)?;
+                d.set_item("tokens", p.tokens)?;
+                d.set_item("score", p.score)?;
+                d.set_item("rerank", p.rerank)?;
+                Ok(d)
+            })
+            .collect()
     }
 
     /// Runs one round of pending background jobs (indexing, embedding, unindexing) and returns

@@ -34,6 +34,23 @@ def test_open_ingest_search(tmp_path):
         e.search("personal", "q", 1)
 
 
+def test_pack_returns_offsets_and_text(tmp_path):
+    text = "I moved to Lisbon last spring — très heureux."
+    with recallrealm.Engine(str(tmp_path), NO_MODEL) as e:
+        e.ingest("personal", [{"id": "s1", "text": text, "parts": [text], "speakers": ["user"]}])
+        while e.run_jobs():
+            pass
+        [passage] = e.pack("personal", "Lisbon")
+        assert passage["source"] == "s1"
+        assert passage["text"] == text
+        assert (passage["start"], passage["end"]) == (0, len(text.encode()))
+        assert passage["tokens"] == -(-len(text) // 4)
+        assert passage["score"] > 0 and passage["rerank"] is None
+        assert e.pack("personal", "Lisbon", budget_tokens=1) == []
+        with pytest.raises(ValueError, match="profile"):
+            e.pack("personal", "Lisbon", profile="best")
+
+
 def test_run_jobs_then_search_finds_the_matching_doc(tmp_path):
     with recallrealm.Engine(str(tmp_path), NO_MODEL) as e:
         docs = [

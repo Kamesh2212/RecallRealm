@@ -38,6 +38,8 @@ class Query:
     time: str = ""
     category: str = ""
     answer: str = ""
+    # Turn-level gold: (doc id, index of the turn in `Doc.parts`). Session docs only.
+    evidence: list[tuple[str, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -96,6 +98,7 @@ def longmemeval(
     for entry in _select(_json_array(path), "question_id", ids, skip, limit):
         docs: list[Doc] = []
         seen_sids: set[str] = set()
+        evidence: list[tuple[str, int]] = []
         for sess, sid, date in zip(
             entry["haystack_sessions"], entry["haystack_session_ids"], entry["haystack_dates"]
         ):
@@ -109,6 +112,7 @@ def longmemeval(
                 continue
             texts = [t["content"] for t in turns]
             if granularity == "session":
+                evidence += [(sid, i) for i, t in enumerate(turns) if t.get("has_answer")]
                 docs.append(
                     Doc(
                         id=sid,
@@ -138,6 +142,7 @@ def longmemeval(
             time=entry.get("question_date", ""),
             category=entry["question_type"],
             answer=str(entry.get("answer", "")),
+            evidence=evidence,
         )
         yield Instance(dataset, entry["question_id"], docs, [q])
 
@@ -150,6 +155,11 @@ def _locomo_sessions(conv: dict) -> Iterator[tuple[int, str, list[dict]]]:
     while f"session_{n}" in conv:
         yield n, conv.get(f"session_{n}_date_time", ""), conv[f"session_{n}"]
         n += 1
+
+
+def _dialog_ids(text: str) -> list[tuple[int, int]]:
+    """Every dialog id in `text` (some evidence strings hold several) as (session, number)."""
+    return [(int(a), int(b)) for a, b in re.findall(r"D(\d+):(\d+)", text)]
 
 
 def _session_of(evidence_id: str) -> str | None:
@@ -175,7 +185,13 @@ def locomo(
     for conv_entry in _select(data, "sample_id", ids, skip, limit):
         conv = conv_entry["conversation"]
         docs: list[Doc] = []
+        # "D3:5" -> ("session_3", index of that dialog in the session).
+        turn_of: dict[tuple[int, int], tuple[str, int]] = {}
         for n, date, dialogs in _locomo_sessions(conv):
+            if granularity == "session":
+                for i, dialog in enumerate(dialogs):
+                    for key in _dialog_ids(dialog.get("dia_id", "")):
+                        turn_of[key] = (f"session_{n}", i)
             lines = [f'{d.get("speaker", "?")} said, "{d.get("text", "")}"' for d in dialogs]
             speakers = [d.get("speaker", "?") for d in dialogs]
             if granularity == "session":
@@ -212,6 +228,11 @@ def locomo(
                     gold=gold,
                     category=str(cat),
                     answer=str(qa.get("answer", qa.get("adversarial_answer", ""))),
+                    evidence=list(
+                        dict.fromkeys(
+                            turn_of[key] for e in ev for key in _dialog_ids(e) if key in turn_of
+                        )
+                    ),
                 )
             )
         yield Instance("locomo", conv_entry["sample_id"], docs, queries)

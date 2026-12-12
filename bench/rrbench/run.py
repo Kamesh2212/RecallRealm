@@ -24,7 +24,7 @@ from pathlib import Path
 
 import psutil
 
-from rrbench import metrics, splits, sysinfo
+from rrbench import budget, metrics, splits, sysinfo
 from rrbench.datasets import DATASETS
 from rrbench.registry import make_system
 
@@ -84,6 +84,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--limit", type=int, default=0, help="number of instances (0 = all)")
     ap.add_argument("--skip", type=int, default=0)
     ap.add_argument("--ks", default="1,3,5,10,20")
+    ap.add_argument("--track", default="retrieval", choices=["retrieval", "budget"],
+                    help="budget: gold turns inside each system's context (session granularity)")
+    ap.add_argument("--budgets", default=",".join(map(str, budget.DEFAULT_BUDGETS)),
+                    help="token budgets of --track budget")
     ap.add_argument("--tag", default="", help="label appended to the output file name")
     ap.add_argument("--split", default="dev", choices=["dev", "test", "all"],
                     help="question split (default dev); test and all need --release-gate")
@@ -96,6 +100,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.split != "dev" and not args.release_gate:
         ap.error(f"--split {args.split} includes held-out test questions; "
                  "tune on dev, and pass --release-gate only for a release-gate run")
+    if args.track == "budget" and args.granularity != "session":
+        ap.error("--track budget needs --granularity session")
 
     ks = sorted({1, *(int(x) for x in args.ks.split(","))})  # R@1 is always reported
     kmax = max(ks)
@@ -104,7 +110,8 @@ def main(argv: list[str] | None = None) -> None:
     ids = splits.ids_for(args.dataset, args.split)
     instances = loader(granularity=args.granularity, limit=args.limit, skip=args.skip, ids=ids)
 
-    out_dir = RESULTS / f"{args.dataset}-{args.granularity}"
+    track = "-budget" if args.track == "budget" else ""
+    out_dir = RESULTS / f"{args.dataset}-{args.granularity}{track}"
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     safe = re.sub(r"[^\w.=-]+", "_", system.name)
@@ -119,6 +126,10 @@ def main(argv: list[str] | None = None) -> None:
             ap.error(f"{out_path} holds instances outside the {args.split} split")
         instances = (i for i in instances if i.id not in finished)
         print(f"resuming {out_path.name}: {len(finished)} instances kept", flush=True)
+
+    if args.track == "budget":
+        _run_budget(args, system, instances, out_path, kept)
+        return
 
     proc = psutil.Process(os.getpid())
     rss_peak = proc.memory_info().rss
@@ -191,6 +202,29 @@ def main(argv: list[str] | None = None) -> None:
     )
     out_path.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2))
     print_summary(summary, ks)
+    print(f"\nper-query: {out_path}")
+
+
+def _run_budget(args, system, instances, out_path: Path, kept: list[dict]) -> None:
+    budgets = [int(b) for b in args.budgets.split(",")]
+    rows, summary = budget.run(system, instances, budgets, out_path, kept, bool(args.resume))
+    primary = f"ev_recall@{budgets[0]}"
+    summary.update(
+        system=system.config(),
+        dataset=args.dataset,
+        granularity=args.granularity,
+        split=args.split,
+        track="budget",
+        instances=len({r["instance"] for r in rows}),
+        primary_metric=primary,
+        cost=vars(system.cost),
+        machine=sysinfo.describe(),
+        args=vars(args),
+    )
+    out_path.with_suffix(".summary.json").write_text(json.dumps(summary, indent=2))
+    print(json.dumps({k: summary[k] for k in
+                      ("overall", "queries", "skipped_without_turn_gold", "unlocated", "perf")},
+                     indent=2))
     print(f"\nper-query: {out_path}")
 
 

@@ -57,16 +57,16 @@ pub fn aggregate(
 /// Weighted RRF over ranked source lists: a source scores `Σ w / (rrf_k + rank)`, rank 1-based
 /// in each list. Lists with weight 0 are skipped. Best first; ties keep the order in which
 /// sources first appear across the lists, taken in order.
-pub fn fuse(lists: &[(f32, Vec<String>)], rrf_k: f32) -> Vec<(String, f32)> {
-    let mut order: Vec<&str> = Vec::new();
-    let mut score: HashMap<&str, f64> = HashMap::new();
+pub fn fuse<T: Clone + Eq + std::hash::Hash>(lists: &[(f32, Vec<T>)], rrf_k: f32) -> Vec<(T, f32)> {
+    let mut order: Vec<&T> = Vec::new();
+    let mut score: HashMap<&T, f64> = HashMap::new();
     for (weight, list) in lists {
         if *weight == 0.0 {
             continue;
         }
         for (i, source) in list.iter().enumerate() {
             let add = f64::from(*weight) / (f64::from(rrf_k) + (i + 1) as f64);
-            match score.get_mut(source.as_str()) {
+            match score.get_mut(source) {
                 Some(s) => *s += add,
                 None => {
                     order.push(source);
@@ -75,11 +75,11 @@ pub fn fuse(lists: &[(f32, Vec<String>)], rrf_k: f32) -> Vec<(String, f32)> {
             }
         }
     }
-    let mut fused: Vec<(&str, f64)> = order.into_iter().map(|s| (s, score[s])).collect();
+    let mut fused: Vec<(&T, f64)> = order.into_iter().map(|s| (s, score[s])).collect();
     fused.sort_by(|a, b| b.1.total_cmp(&a.1));
     fused
         .into_iter()
-        .map(|(s, v)| (s.to_string(), v as f32))
+        .map(|(s, v)| (s.clone(), v as f32))
         .collect()
 }
 

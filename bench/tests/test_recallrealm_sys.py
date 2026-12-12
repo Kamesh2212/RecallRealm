@@ -38,7 +38,18 @@ def test_parse_spec_reranker_keys():
     }
 
 
-@pytest.mark.parametrize("spec", ["agg=mean", "typo=1", "profile=turbo"])
+def test_parse_spec_packing_keys():
+    assert parse_spec("mmr=1,merge=0,pack=topk") == {
+        "retrieval": {"mmr_lambda": 1.0, "merge_spans": False}
+    }
+    assert parse_spec("merge=1") == {"retrieval": {"merge_spans": True}}
+    assert make_system("recallrealm:pack=topk").top_k
+    assert not make_system("recallrealm:mmr=1").top_k
+
+
+@pytest.mark.parametrize(
+    "spec", ["agg=mean", "typo=1", "profile=turbo", "merge=yes", "pack=other"]
+)
 def test_parse_spec_rejects_bad_options(spec):
     with pytest.raises(SystemExit):
         parse_spec(spec)
@@ -74,6 +85,8 @@ def test_end_to_end_when_the_binding_is_installed(tmp_path):
             ]
         )
         assert s.search("what is my cat called?", 2)[0] == "a"
+        assert s.pack("cat", 2000) == [("a", "I adopted a cat named Miso.")]
+        assert s.pack("cat", 1) == []
         assert s.config()["engine"]["models"]["embedder"] is None
     finally:
         s.close()

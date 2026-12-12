@@ -15,13 +15,17 @@ pub mod jobs;
 pub mod keyword;
 pub mod models;
 pub mod normalise;
+pub mod pack;
 pub mod redact;
 pub mod retrieval;
 pub mod store;
 pub mod vectors;
 
 pub use config::{Config, Profile};
-pub use engine::{BuildProgress, Document, EmbedderStatus, Engine, Hit, SearchOptions};
+pub use engine::{
+    BuildProgress, Document, EmbedderStatus, Engine, Hit, PackOptions, Packed, Passage,
+    SearchOptions,
+};
 pub use error::{Error, Result};
 pub use filter::{SearchFilter, TimeRange};
 
