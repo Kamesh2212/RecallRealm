@@ -246,7 +246,7 @@ impl Default for Retrieval {
             rerank_max_tokens: 256,
             profile: Profile::Quality,
             budget_tokens: 2000,
-            mmr_lambda: 0.7,
+            mmr_lambda: 0.9,
             merge_spans: true,
             pack_candidates: 200,
         }
