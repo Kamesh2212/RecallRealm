@@ -7,8 +7,8 @@ use std::path::Path;
 use rr_core::pack::estimate_tokens;
 use rr_core::vectors::Encoder;
 use rr_core::{
-    Config, Document, Engine, Hit, ListRank, PackOptions, Packed, Profile, SearchFilter,
-    SearchOptions,
+    Config, Document, Engine, Hit, ListRank, Off, PackOptions, Packed, Profile, SearchFilter,
+    SearchOptions, Stage, TimeRange, Traced,
 };
 
 const DIM: usize = 384;
@@ -491,6 +491,134 @@ fn zero_weight_list_has_no_rank() {
     assert!(!hits.is_empty());
     assert!(hits.iter().all(|h| h.trace.bm25.is_none()));
     assert!(hits.iter().all(|h| h.trace.vector.is_some()));
+}
+
+fn traced(eng: &Engine, query: &str, k: usize, opts: &SearchOptions) -> Traced {
+    eng.search_traced("personal", query, k, "", opts).unwrap()
+}
+
+/// [`traced`] with the fake encoder, for stores with vectors.
+fn traced_fake(
+    eng: &Engine,
+    query: &str,
+    k: usize,
+    opts: &SearchOptions,
+    scorer: Option<&dyn PairScorer>,
+) -> Traced {
+    eng.search_traced_with("personal", query, k, "", &Fake, scorer, opts)
+        .unwrap()
+}
+
+#[test]
+fn query_trace_reports_skipped_stages() {
+    let mut f = open_with(|c| c.models.embedder = None);
+    f.eng.ingest("personal", &[doc("a", A)]).unwrap();
+    while f.eng.run_jobs().unwrap().done > 0 {}
+
+    let q = traced(&f.eng, "lighthouse", 5, &SearchOptions::default()).query;
+    assert_eq!(q.vector, Stage::Off(Off::NoModel));
+    assert_eq!(q.bm25, Stage::Ran);
+    assert_eq!(q.rerank, Stage::Off(Off::NoModel));
+    assert_eq!((q.vector_candidates, q.bm25_candidates), (0, 1));
+    assert_eq!(q.eligible_chunks, None);
+    assert_eq!(
+        (q.ms.encode, q.ms.vector, q.ms.rerank, q.ms.pack),
+        (0.0, 0.0, 0.0, 0.0)
+    );
+    assert!(q.ms.total > 0.0);
+
+    let fast = SearchOptions {
+        profile: Some(Profile::Fast),
+        ..Default::default()
+    };
+    let q = traced(&f.eng, "lighthouse", 5, &fast).query;
+    assert_eq!(q.profile, Profile::Fast);
+    assert_eq!(q.rerank, Stage::Off(Off::FastProfile));
+
+    let none = traced(&f.eng, "lighthouse", 0, &SearchOptions::default());
+    assert!(none.hits.is_empty());
+    assert_eq!(none.query.bm25, Stage::Off(Off::NothingToRank));
+    assert_eq!(none.query.vector, Stage::Off(Off::NoModel));
+    assert_eq!(none.query.bm25_candidates, 0);
+
+    let f = three_docs(|c| {
+        c.retrieval.w_bm25 = 0.0;
+        c.retrieval.rerank_depth = 0;
+    });
+    let q = traced_fake(&f.eng, "  ", 5, &SearchOptions::default(), None).query;
+    assert_eq!(q.vector, Stage::Off(Off::NothingToRank));
+    assert_eq!(q.bm25, Stage::Off(Off::ZeroWeight));
+    assert_eq!(q.rerank, Stage::Off(Off::ZeroDepth));
+}
+
+#[test]
+fn query_trace_reports_filter_and_count() {
+    let f = three_docs(|c| c.retrieval.rerank_depth = 2);
+    let filter = SearchFilter {
+        recorded: TimeRange {
+            from: Some(0),
+            to: None,
+        },
+        ..Default::default()
+    };
+    let opts = SearchOptions {
+        filter,
+        ..Default::default()
+    };
+    let scorer = Prefers::new("tomatoes");
+    let q = traced_fake(&f.eng, "lighthouse", 5, &opts, Some(&scorer)).query;
+    assert_eq!(q.filter, filter);
+    assert_eq!(q.eligible_chunks, Some(3));
+    assert_eq!((q.vector_candidates, q.bm25_candidates), (3, 1));
+    assert_eq!((q.vector, q.bm25), (Stage::Ran, Stage::Ran));
+    assert_eq!(q.rerank, Stage::Ran);
+    assert_eq!(q.profile, Profile::Quality);
+    assert_eq!(q.aggregation, f.eng.config().retrieval.aggregation);
+    assert_eq!(q.rrf_k, f.eng.config().retrieval.rrf_k);
+    assert_eq!((q.w_vector, q.w_bm25), (1.0, 1.0));
+
+    // A window in the past keeps nothing.
+    let past = SearchOptions {
+        filter: SearchFilter {
+            recorded: TimeRange {
+                from: None,
+                to: Some(1),
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let got = traced_fake(&f.eng, "lighthouse", 5, &past, Some(&scorer));
+    assert!(got.hits.is_empty());
+    assert_eq!(got.query.eligible_chunks, Some(0));
+    assert_eq!(got.query.rerank, Stage::Off(Off::NothingToRank));
+}
+
+#[test]
+fn search_traced_hits_equal_search_opts() {
+    let f = three_docs(|_| {});
+    let scorer = Prefers::new("tomatoes");
+    let opts = SearchOptions::default();
+    for q in ["lighthouse crimson", "the garden meeting", "zeppelin"] {
+        let plain = f
+            .eng
+            .search_with_scorer("personal", q, 10, "", &Fake, &scorer, &opts)
+            .unwrap();
+        assert_eq!(traced_fake(&f.eng, q, 10, &opts, Some(&scorer)).hits, plain);
+    }
+
+    // The public entry points, without models.
+    let mut f = open_with(|c| c.models.embedder = None);
+    f.eng
+        .ingest("personal", &[doc("a", A), doc("c", C)])
+        .unwrap();
+    while f.eng.run_jobs().unwrap().done > 0 {}
+    let plain = f
+        .eng
+        .search_opts("personal", "lighthouse garden", 10, "", &opts)
+        .unwrap();
+    assert_eq!(plain.len(), 2);
+    assert_eq!(traced(&f.eng, "lighthouse garden", 10, &opts).hits, plain);
 }
 
 #[test]

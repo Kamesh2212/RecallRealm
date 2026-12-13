@@ -26,11 +26,11 @@ pub mod vectors;
 pub use config::{Config, Profile};
 pub use engine::{
     BuildProgress, Document, EmbedderStatus, Engine, Hit, PackOptions, Packed, Passage,
-    SearchOptions,
+    SearchOptions, Traced,
 };
 pub use error::{Error, Result};
 pub use filter::{SearchFilter, TimeRange};
-pub use trace::{HitTrace, ListRank};
+pub use trace::{HitTrace, ListRank, Off, QueryTrace, Stage, StageMs};
 
 /// The engine version, as built.
 pub fn version() -> &'static str {
