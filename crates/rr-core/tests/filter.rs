@@ -7,7 +7,9 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rr_core::vectors::Encoder;
-use rr_core::{Config, Document, Engine, Hit, SearchFilter, TimeRange, retrieval};
+use rr_core::{
+    Config, Document, Engine, Hit, HitTrace, ListRank, SearchFilter, TimeRange, retrieval,
+};
 
 const DIM: usize = 384;
 
@@ -221,11 +223,29 @@ fn oracle_search(
             .map(|(s, _)| s)
             .collect()
     };
-    let lists = [(r.w_vector, ranked(&vec)), (r.w_bm25, ranked(&bm25))];
+    let (vec_names, bm25_names) = (ranked(&vec), ranked(&bm25));
+    let place = |hits: &[(i64, f64)], source: &str| {
+        retrieval::aggregate(hits, &source_of, r.aggregation)
+            .into_iter()
+            .take(cut)
+            .enumerate()
+            .find(|(_, (s, _))| s == source)
+            .map(|(i, (_, score))| ListRank {
+                rank: i + 1,
+                score: score as f32,
+            })
+    };
+    let lists = [(r.w_vector, vec_names), (r.w_bm25, bm25_names)];
     retrieval::fuse(&lists, r.rrf_k)
         .into_iter()
         .take(k)
-        .map(|(source, score)| Hit {
+        .enumerate()
+        .map(|(i, (source, score))| Hit {
+            trace: HitTrace {
+                vector: place(&vec, &source),
+                bm25: place(&bm25, &source),
+                fused_rank: i + 1,
+            },
             source,
             score,
             rerank: None,

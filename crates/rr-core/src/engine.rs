@@ -28,6 +28,7 @@ use crate::store::Store;
 use crate::store::delete;
 use crate::store::ingest::JOB_UNINDEX;
 use crate::store::ingest::{self, Ingested};
+use crate::trace::{HitTrace, ListRank};
 use crate::vectors::{self, Encoder, Vectors};
 use crate::{jobs, keyword};
 
@@ -59,6 +60,8 @@ pub struct Hit {
     /// The cross-encoder's score when this source was reranked; `None` when reranking was off
     /// or the source fell below `retrieval.rerank_depth`.
     pub rerank: Option<f32>,
+    /// Where the source stood in each list and after fusion.
+    pub trace: HitTrace,
 }
 
 /// Per-search options for [`Engine::search_opts`].
@@ -154,6 +157,20 @@ struct Ranked {
     bm25_hits: Candidates,
     /// Source identity of every chunk in the two lists.
     source_of: HashMap<i64, String>,
+}
+
+/// Each source's place in an aggregated, cut list.
+fn places(list: &[(String, f64)]) -> HashMap<&str, ListRank> {
+    list.iter()
+        .enumerate()
+        .map(|(i, (source, score))| {
+            let rank = ListRank {
+                rank: i + 1,
+                score: *score as f32,
+            };
+            (source.as_str(), rank)
+        })
+        .collect()
 }
 
 /// One model's embedder and vectors.
@@ -940,16 +957,23 @@ impl Engine {
             .collect();
         let source_of = self.sources_of(namespace, &rowids)?;
         let cut = r.pool.max(k);
-        let ranked = |hits: &[(i64, f64)]| -> Vec<String> {
-            retrieval::aggregate(hits, &source_of, r.aggregation)
-                .into_iter()
-                .take(cut)
-                .map(|(source, _)| source)
-                .collect()
+        let ranked = |hits: &[(i64, f64)]| -> Vec<(String, f64)> {
+            let mut list = retrieval::aggregate(hits, &source_of, r.aggregation);
+            list.truncate(cut);
+            list
         };
-        let lists = [
-            (r.w_vector, ranked(&vec_hits)),
-            (r.w_bm25, ranked(&bm25_hits)),
+        // A list with weight 0 is not searched (`lists`), so it gives no rank here.
+        let (vec_ranked, bm25_ranked) = (ranked(&vec_hits), ranked(&bm25_hits));
+        let (vec_places, bm25_places) = (places(&vec_ranked), places(&bm25_ranked));
+        let trace_of = |source: &str, i: usize| HitTrace {
+            vector: vec_places.get(source).copied(),
+            bm25: bm25_places.get(source).copied(),
+            fused_rank: i + 1,
+        };
+        let names = |list: &[(String, f64)]| list.iter().map(|(s, _)| s.clone()).collect();
+        let lists: [(f32, Vec<String>); 2] = [
+            (r.w_vector, names(&vec_ranked)),
+            (r.w_bm25, names(&bm25_ranked)),
         ];
         let fused = retrieval::fuse(&lists, r.rrf_k);
         let depth = r.rerank_depth.min(fused.len());
@@ -959,7 +983,9 @@ impl Engine {
             let hits = fused
                 .into_iter()
                 .take(k)
-                .map(|(source, score)| Hit {
+                .enumerate()
+                .map(|(i, (source, score))| Hit {
+                    trace: trace_of(&source, i),
                     source,
                     score,
                     rerank: None,
@@ -1007,6 +1033,7 @@ impl Engine {
         for i in order.into_iter().chain(depth..fused.len()).take(k) {
             let (source, score) = fused[i].take().expect("each index once");
             hits.push(Hit {
+                trace: trace_of(&source, i),
                 source,
                 score,
                 // Only head indices (< depth) have a score.

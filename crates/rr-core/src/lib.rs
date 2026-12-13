@@ -20,6 +20,7 @@ mod quote;
 pub mod redact;
 pub mod retrieval;
 pub mod store;
+pub mod trace;
 pub mod vectors;
 
 pub use config::{Config, Profile};
@@ -29,6 +30,7 @@ pub use engine::{
 };
 pub use error::{Error, Result};
 pub use filter::{SearchFilter, TimeRange};
+pub use trace::{HitTrace, ListRank};
 
 /// The engine version, as built.
 pub fn version() -> &'static str {

@@ -7,7 +7,8 @@ use std::path::Path;
 use rr_core::pack::estimate_tokens;
 use rr_core::vectors::Encoder;
 use rr_core::{
-    Config, Document, Engine, Hit, PackOptions, Packed, Profile, SearchFilter, SearchOptions,
+    Config, Document, Engine, Hit, ListRank, PackOptions, Packed, Profile, SearchFilter,
+    SearchOptions,
 };
 
 const DIM: usize = 384;
@@ -408,6 +409,88 @@ fn rerank_off_paths_equal_fused() {
     assert!(!plain.is_empty());
     assert_eq!(with_opts, plain);
     assert!(with_opts.iter().all(|h| h.rerank.is_none()));
+}
+
+/// The place `source` has in `list`, worked out from the chunk candidates: a source scores its
+/// best chunk (the default aggregation) and sources are ranked by that score.
+fn expected_place(
+    list: &[(i64, f64)],
+    rows: &HashMap<i64, (String, String)>,
+    source: &str,
+) -> Option<ListRank> {
+    let mut best: Vec<(&str, f64)> = Vec::new();
+    for (rowid, score) in list {
+        let s = rows[rowid].0.as_str();
+        match best.iter_mut().find(|(b, _)| *b == s) {
+            Some(b) => b.1 = b.1.max(*score),
+            None => best.push((s, *score)),
+        }
+    }
+    best.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let i = best.iter().position(|&(s, _)| s == source)?;
+    Some(ListRank {
+        rank: i + 1,
+        score: best[i].1 as f32,
+    })
+}
+
+#[test]
+fn hit_trace_matches_hand_computed_ranks() {
+    let f = three_docs(|_| {});
+    let q = "lighthouse crimson";
+    let (vec, bm25) = f
+        .eng
+        .candidate_lists_with("personal", q, &SearchFilter::default(), &Fake)
+        .unwrap();
+    let all: Vec<i64> = vec.iter().chain(&bm25).map(|&(r, _)| r).collect();
+    let rows = chunk_rows(&f.eng, &all);
+    let hits = search(&f.eng, "personal", q, 10);
+    assert_eq!(hits.len(), 3);
+    for (i, h) in hits.iter().enumerate() {
+        assert_eq!(h.trace.fused_rank, i + 1);
+        assert_eq!(h.trace.vector, expected_place(&vec, &rows, &h.source));
+        assert_eq!(h.trace.bm25, expected_place(&bm25, &rows, &h.source));
+    }
+    // Only `a` has the query's words, so it alone is in both lists.
+    assert_eq!(hits[0].source, "a");
+    assert_eq!(hits[0].trace.bm25.unwrap().rank, 1);
+    assert!(hits.iter().all(|h| h.trace.vector.is_some()));
+    assert!(hits[1..].iter().all(|h| h.trace.bm25.is_none()));
+}
+
+/// Scores passages in increasing order, so reranking reverses the head.
+struct Reverses;
+
+impl PairScorer for Reverses {
+    fn score(&self, _query: &str, passages: &[&str]) -> rr_core::Result<Vec<f32>> {
+        Ok((0..passages.len()).map(|i| i as f32).collect())
+    }
+}
+
+#[test]
+fn hit_trace_fused_rank_survives_rerank() {
+    let (f, _) = memo_docs(|c| c.retrieval.rerank_depth = 12);
+    let base = search(&f.eng, "personal", "memo", 12);
+    let hits = reranked(&f.eng, 12, &Reverses, None);
+    for (i, h) in hits.iter().enumerate() {
+        assert_eq!(h.trace.fused_rank, 12 - i);
+        assert_eq!(h.trace, base[11 - i].trace);
+    }
+}
+
+#[test]
+fn zero_weight_list_has_no_rank() {
+    let f = three_docs(|c| c.retrieval.w_vector = 0.0);
+    let hits = search(&f.eng, "personal", A, 10);
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|h| h.trace.vector.is_none()));
+    assert!(hits.iter().all(|h| h.trace.bm25.is_some()));
+
+    let f = three_docs(|c| c.retrieval.w_bm25 = 0.0);
+    let hits = search(&f.eng, "personal", A, 10);
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|h| h.trace.bm25.is_none()));
+    assert!(hits.iter().all(|h| h.trace.vector.is_some()));
 }
 
 #[test]
