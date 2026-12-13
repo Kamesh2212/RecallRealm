@@ -4,8 +4,11 @@
 
 use std::path::Path;
 
+use rr_core::pack::estimate_tokens;
 use rr_core::vectors::Encoder;
-use rr_core::{Config, Document, Engine, Hit, Profile, SearchFilter, SearchOptions};
+use rr_core::{
+    Config, Document, Engine, Hit, PackOptions, Packed, Profile, SearchFilter, SearchOptions,
+};
 
 const DIM: usize = 384;
 
@@ -443,6 +446,138 @@ fn chunk_rows(eng: &Engine, rowids: &[i64]) -> HashMap<i64, (String, String)> {
             (rowid, (identity, text))
         })
         .collect()
+}
+
+#[test]
+fn search_unchanged_by_pack_refactor() {
+    let f = three_docs(|_| {});
+    let got: Vec<(String, f32)> = search(&f.eng, "personal", "the garden boat", 10)
+        .into_iter()
+        .map(|h| (h.source, h.score))
+        .collect();
+    assert_eq!(
+        format!("{got:?}"),
+        r#"[("c", 0.032786883), ("a", 0.032258064), ("b", 0.015873017)]"#
+    );
+}
+
+const TURNS: [&str; 3] = [
+    "I moved to Lisbon in the spring — très heureux.",
+    "The lighthouse keeper painted the boat crimson.",
+    "She planted tomatoes and basil in the garden.",
+];
+
+/// Two sources of one-turn chunks.
+fn turn_docs(edit: impl FnOnce(&mut Config)) -> Fixture {
+    let mut f = open_with(|c| {
+        c.chunking.max_chars = 60;
+        edit(c);
+    });
+    let conversation = |id: &str, parts: &[&str]| Document {
+        id: id.into(),
+        text: parts.join("\n"),
+        time: String::new(),
+        parts: parts.iter().map(|p| (*p).to_owned()).collect(),
+        speakers: vec!["user".into(); parts.len()],
+    };
+    f.eng
+        .ingest(
+            "personal",
+            &[
+                conversation("trip", &TURNS),
+                conversation("work", &["The budget meeting moved to thursday."]),
+            ],
+        )
+        .unwrap();
+    drain(&mut f.eng);
+    f
+}
+
+fn pack(eng: &Engine, query: &str, budget_tokens: usize) -> Packed {
+    let opts = PackOptions {
+        budget_tokens: Some(budget_tokens),
+        ..Default::default()
+    };
+    eng.pack_with("personal", query, "", &opts, &Fake, None)
+        .unwrap()
+}
+
+/// `read_range(start, end)` of the stored text of `source`.
+fn stored_range(eng: &Engine, source: &str, start: usize, end: usize) -> String {
+    let conn = eng.store().conn();
+    let id: i64 = conn
+        .query_row("SELECT id FROM source WHERE identity = ?1", [source], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    rr_core::store::text::read_range(conn, id, start, end, &rr_core::codec::Dictionary::None)
+        .unwrap()
+}
+
+#[test]
+fn pack_text_is_verbatim_read_range() {
+    for merge in [true, false] {
+        let f = turn_docs(|c| c.retrieval.merge_spans = merge);
+        let packed = pack(&f.eng, "lighthouse boat", 2000);
+        assert_eq!(packed.passages.len(), if merge { 2 } else { 4 });
+        for p in &packed.passages {
+            assert_eq!(p.text, stored_range(&f.eng, &p.source, p.start, p.end));
+            assert_eq!(p.tokens, estimate_tokens(&p.text));
+            // The normaliser puts a blank line between turns; each turn is as it was given.
+            if p.source == "trip" {
+                let ingested = p.text.split("\n\n").all(|turn| TURNS.contains(&turn));
+                assert!(ingested, "{:?}", p.text);
+            }
+            assert!(p.score > 0.0 && p.rerank.is_none());
+        }
+    }
+}
+
+#[test]
+fn pack_merges_adjacent_turns_of_one_source() {
+    let f = turn_docs(|_| {});
+    let packed = pack(&f.eng, "lighthouse boat", 2000);
+    let trip: Vec<_> = packed
+        .passages
+        .iter()
+        .filter(|p| p.source == "trip")
+        .collect();
+    assert_eq!(trip.len(), 1);
+    assert!(TURNS.iter().all(|t| trip[0].text.contains(t)));
+}
+
+#[test]
+fn pack_respects_budget_on_real_store() {
+    let f = turn_docs(|_| {});
+    for budget in 0..60 {
+        let packed = pack(&f.eng, "lighthouse boat", budget);
+        let sum: usize = packed.passages.iter().map(|p| p.tokens).sum();
+        assert_eq!(packed.tokens, sum);
+        assert!(sum <= budget, "{sum} > {budget}");
+        // The shortest turn is 10 tokens.
+        assert_eq!(packed.passages.is_empty(), budget < 10, "budget {budget}");
+    }
+    assert!(pack(&f.eng, "  ", 2000).passages.is_empty());
+    // No budget in the call: the configured one.
+    let f = turn_docs(|c| c.retrieval.budget_tokens = 0);
+    let opts = PackOptions::default();
+    let packed = f
+        .eng
+        .pack_with("personal", "lighthouse", "", &opts, &Fake, None)
+        .unwrap();
+    assert!(packed.passages.is_empty());
+}
+
+#[test]
+fn pack_reports_the_sources_rerank_score() {
+    let f = turn_docs(|_| {});
+    let scorer = Prefers::new("tomatoes");
+    let opts = PackOptions::default();
+    let packed = f
+        .eng
+        .pack_with("personal", "lighthouse", "", &opts, &Fake, Some(&scorer))
+        .unwrap();
+    assert!(packed.passages.iter().all(|p| p.rerank.is_some()));
 }
 
 #[test]
