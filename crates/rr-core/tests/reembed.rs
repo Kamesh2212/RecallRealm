@@ -1037,12 +1037,12 @@ fn swap_time_at_12k_chunks() {
     eprintln!("swap + gc at {n} chunks (384 -> 768, one chunk embedded first): {ms:.1} ms");
 }
 
-/// Encodes like [`Fake::b`], sleeping `per_chunk` for every text, and records how long each
-/// call (one batch) really took.
+/// Encodes like [`Fake::b`], sleeping `per_chunk` for every text, and records the number of
+/// chunks in each batch.
 struct Slow {
     inner: Fake,
     per_chunk: std::time::Duration,
-    took: std::cell::RefCell<Vec<std::time::Duration>>,
+    batches: std::cell::RefCell<Vec<usize>>,
 }
 
 impl Encoder for Slow {
@@ -1050,19 +1050,17 @@ impl Encoder for Slow {
         self.inner.dim
     }
     fn encode(&self, texts: &[&str]) -> rr_core::Result<Vec<Vec<f32>>> {
-        let t = std::time::Instant::now();
         std::thread::sleep(self.per_chunk * texts.len() as u32);
-        let out = self.inner.encode(texts);
-        self.took.borrow_mut().push(t.elapsed());
-        out
+        self.batches.borrow_mut().push(texts.len());
+        self.inner.encode(texts)
     }
 }
 
 /// Builds `n` chunks with an encoder taking `per_chunk` each under a 200 ms budget. Every call
-/// that does not finish the build lasts at least the budget and overruns it by at most its last
-/// batch (as measured: CI timers overshoot sleeps) plus a little for the rest of `run_jobs`; the
-/// last batch is sized to the time left, so it stays short even for a slow model. Returns the
-/// number of calls.
+/// that does not finish the build lasts at least the budget, and is bounded in chunks rather than
+/// time, so a stalled runner cannot fail it: a sleep never returns early, so the measured time per
+/// chunk is at least `per_chunk`, and each batch is sized to the time left. Returns the number of
+/// calls.
 fn bounded_build(n: usize, per_chunk: std::time::Duration) -> usize {
     let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let total = {
@@ -1076,9 +1074,12 @@ fn bounded_build(n: usize, per_chunk: std::time::Duration) -> usize {
     let slow = Slow {
         inner: Fake::b(),
         per_chunk,
-        took: Default::default(),
+        batches: Default::default(),
     };
     let a = Fake::a();
+    // The chunks that fit the budget at the model's speed.
+    let fit = (budget.as_nanos() / per_chunk.as_nanos()) as usize;
+    let max_batch = fit.clamp(1, vectors::BATCH);
     let mut calls = 0;
     let mut prev = 0;
     while building(&eng).is_some() {
@@ -1089,21 +1090,30 @@ fn bounded_build(n: usize, per_chunk: std::time::Duration) -> usize {
         let done = building(&eng).map_or(total, |q| q.done);
         assert!(done > prev, "call {calls} made no progress");
         prev = done;
-        let last_batch = slow.took.borrow().last().copied().unwrap_or_default();
         assert!(
             done == total || took >= budget,
             "call {calls} stopped early: {took:?}"
         );
+        let batches = slow.batches.take();
+        // The first batch of all is a probe, sized before the model's speed is known.
+        let probe = if calls == 1 { vectors::PROBE } else { 0 };
+        for (i, &size) in batches.iter().enumerate() {
+            let max = if i == 0 {
+                max_batch.max(probe)
+            } else {
+                max_batch
+            };
+            assert!(
+                size <= max,
+                "call {calls}: batch {i} of {size} chunks, max {max}"
+            );
+        }
+        // A batch starts only before the deadline and fits the time left (at least one chunk),
+        // so a call overruns by at most one chunk.
+        let encoded: usize = batches.iter().sum();
         assert!(
-            took < budget + last_batch + std::time::Duration::from_millis(250),
-            "call {calls} overran: {took:?}, last batch {last_batch:?}"
-        );
-        // Once the model's speed is known, no batch is much longer than the budget (whole batches
-        // of 64 would be 1.6 s for the slow model).
-        assert!(
-            calls == 1
-                || last_batch < budget + 2 * per_chunk + std::time::Duration::from_millis(150),
-            "call {calls}: batch of {last_batch:?}"
+            encoded <= (fit + 1).max(probe),
+            "call {calls} overran: {encoded} chunks in batches {batches:?}"
         );
         // The mark and the file agree after every call.
         if done < total {
