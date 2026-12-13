@@ -30,7 +30,7 @@ pub use engine::{
 };
 pub use error::{Error, Result};
 pub use filter::{SearchFilter, TimeRange};
-pub use trace::{HitTrace, ListRank, Off, QueryTrace, Stage, StageMs};
+pub use trace::{HitTrace, ListRank, Off, PassageTrace, QueryTrace, Stage, StageMs};
 
 /// The engine version, as built.
 pub fn version() -> &'static str {

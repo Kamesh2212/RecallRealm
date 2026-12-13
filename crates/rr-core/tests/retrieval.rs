@@ -780,6 +780,34 @@ fn pack_respects_budget_on_real_store() {
 }
 
 #[test]
+fn passage_trace_counts_merged_chunks() {
+    let f = turn_docs(|_| {});
+    let packed = pack(&f.eng, "lighthouse boat", 2000);
+    let hits = search(&f.eng, "personal", "lighthouse boat", 50);
+    for p in &packed.passages {
+        let at = hits.iter().position(|h| h.source == p.source).unwrap();
+        assert_eq!(p.trace.source_rank, at + 1);
+        assert_eq!(p.trace.hit, hits[at].trace);
+        assert_eq!(p.trace.chunks, if p.source == "trip" { 3 } else { 1 });
+        assert!((1..=4).contains(&p.trace.chunk_rank), "{:?}", p.trace);
+    }
+    // The fused chunk list starts with the chunk that has the query's words, in `trip`.
+    let trip = packed.passages.iter().find(|p| p.source == "trip").unwrap();
+    assert_eq!(trip.trace.chunk_rank, 1);
+    assert_eq!(packed.query.vector, Stage::Ran);
+    assert!(packed.query.ms.total >= packed.query.ms.pack);
+    assert!(packed.query.ms.pack > 0.0);
+
+    // Unmerged, each passage is one chunk with its own place.
+    let f = turn_docs(|c| c.retrieval.merge_spans = false);
+    let packed = pack(&f.eng, "lighthouse boat", 2000);
+    let mut ranks: Vec<usize> = packed.passages.iter().map(|p| p.trace.chunk_rank).collect();
+    ranks.sort_unstable();
+    assert_eq!(ranks, [1, 2, 3, 4]);
+    assert!(packed.passages.iter().all(|p| p.trace.chunks == 1));
+}
+
+#[test]
 fn pack_reports_the_sources_rerank_score() {
     let f = turn_docs(|_| {});
     let scorer = Prefers::new("tomatoes");

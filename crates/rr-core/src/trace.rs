@@ -23,6 +23,19 @@ pub struct HitTrace {
     pub fused_rank: usize,
 }
 
+/// Why a passage is in the packed result.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PassageTrace {
+    /// The trace of the passage's source.
+    pub hit: HitTrace,
+    /// 1-based place of the source in the final hit list.
+    pub source_rank: usize,
+    /// 1-based place of the best member chunk in the fused chunk lists.
+    pub chunk_rank: usize,
+    /// Chunks merged into the passage.
+    pub chunks: usize,
+}
+
 /// Why a part of a search did not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Off {

@@ -29,7 +29,7 @@ use crate::store::Store;
 use crate::store::delete;
 use crate::store::ingest::JOB_UNINDEX;
 use crate::store::ingest::{self, Ingested};
-use crate::trace::{HitTrace, ListRank, Off, QueryTrace, Stage, StageMs};
+use crate::trace::{HitTrace, ListRank, Off, PassageTrace, QueryTrace, Stage, StageMs};
 use crate::vectors::{self, Encoder, Vectors};
 use crate::{jobs, keyword};
 
@@ -93,12 +93,15 @@ pub struct PackOptions {
 }
 
 /// Evidence packed into a token budget (design §8.2 step 6).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Packed {
     /// In the order their first chunk was selected.
     pub passages: Vec<Passage>,
     /// Sum of the passages' tokens.
     pub tokens: usize,
+    /// How the underlying search was answered. It holds timings, so two packings of the same
+    /// store are compared by `passages` and `tokens`, not as a whole.
+    pub query: QueryTrace,
 }
 
 impl Packed {
@@ -137,6 +140,8 @@ pub struct Passage {
     pub score: f32,
     /// The cross-encoder's score of the source, as in [`Hit::rerank`].
     pub rerank: Option<f32>,
+    /// Where the source and the passage's chunks stood.
+    pub trace: PassageTrace,
 }
 
 /// Where a model change stands (#22).
@@ -854,6 +859,7 @@ impl Engine {
         scorer: Option<&dyn PairScorer>,
         encode: impl FnOnce(&str) -> Result<Vec<f32>>,
     ) -> Result<Packed> {
+        let begin = Instant::now();
         let r = &self.config.retrieval;
         let found = self.ranked(
             namespace,
@@ -865,12 +871,8 @@ impl Engine {
             scorer,
             encode,
         )?;
+        let pack_start = Instant::now();
         let budget = opts.budget_tokens.unwrap_or(r.budget_tokens);
-        let rerank_of: HashMap<&str, Option<f32>> = found
-            .hits
-            .iter()
-            .map(|h| (h.source.as_str(), h.rerank))
-            .collect();
         let source_rank: HashMap<&str, usize> = found
             .hits
             .iter()
@@ -886,11 +888,14 @@ impl Engine {
             (r.w_bm25, rowids(&found.bm25_hits)),
         ];
         let reciprocal = |rank: usize| 1.0 / (r.rrf_k + rank as f32);
+        // Each chunk's place (0-based) in the fused chunk lists.
+        let mut chunk_rank: HashMap<i64, usize> = HashMap::new();
         let mut rel: Vec<(i64, f32)> = retrieval::fuse(&chunk_lists, r.rrf_k)
             .into_iter()
             .enumerate()
             .filter_map(|(crank, (rowid, _))| {
                 let srank = *source_rank.get(found.source_of.get(&rowid)?.as_str())?;
+                chunk_rank.insert(rowid, crank);
                 Some((rowid, reciprocal(srank) + reciprocal(crank)))
             })
             .collect();
@@ -916,6 +921,10 @@ impl Engine {
                     &Dictionary::None,
                 )?;
                 let source = &found.source_of[&first.rowid];
+                // Every candidate's source is a hit and has a fused chunk rank.
+                let srank = source_rank[source.as_str()];
+                let hit = &found.hits[srank];
+                let best_chunk = group.members.iter().map(|&c| chunk_rank[&cands[c].rowid]);
                 passages.push(Passage {
                     source: source.clone(),
                     start: group.start,
@@ -927,7 +936,13 @@ impl Engine {
                         .iter()
                         .map(|&c| cands[c].rel)
                         .fold(0.0, f32::max),
-                    rerank: rerank_of.get(source.as_str()).copied().flatten(),
+                    rerank: hit.rerank,
+                    trace: PassageTrace {
+                        hit: hit.trace,
+                        source_rank: srank + 1,
+                        chunk_rank: best_chunk.min().expect("a passage has a chunk") + 1,
+                        chunks: group.members.len(),
+                    },
                 });
             }
             let tokens = passages.iter().map(|p| p.tokens).sum();
@@ -938,7 +953,14 @@ impl Engine {
                 "{tokens} tokens over a budget of {budget}"
             );
             if tokens <= budget {
-                return Ok(Packed { passages, tokens });
+                let mut query = found.query;
+                query.ms.pack = elapsed_ms(pack_start);
+                query.ms.total = elapsed_ms(begin);
+                return Ok(Packed {
+                    passages,
+                    tokens,
+                    query,
+                });
             }
             let weakest = (0..members.len())
                 .min_by(|&a, &b| cands[members[a]].rel.total_cmp(&cands[members[b]].rel))
