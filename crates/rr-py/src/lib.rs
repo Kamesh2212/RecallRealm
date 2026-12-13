@@ -86,6 +86,119 @@ fn parse_profile(profile: Option<&str>) -> PyResult<Option<rr_core::Profile>> {
     })
 }
 
+fn search_options(
+    recorded_from: Option<i64>,
+    recorded_to: Option<i64>,
+    event_from: Option<i64>,
+    event_to: Option<i64>,
+    profile: Option<&str>,
+) -> PyResult<rr_core::SearchOptions> {
+    Ok(rr_core::SearchOptions {
+        profile: parse_profile(profile)?,
+        filter: rr_core::SearchFilter {
+            recorded: rr_core::TimeRange {
+                from: recorded_from,
+                to: recorded_to,
+            },
+            event: rr_core::TimeRange {
+                from: event_from,
+                to: event_to,
+            },
+        },
+    })
+}
+
+fn pack_options(
+    budget_tokens: Option<usize>,
+    profile: Option<&str>,
+) -> PyResult<rr_core::PackOptions> {
+    Ok(rr_core::PackOptions {
+        search: rr_core::SearchOptions {
+            profile: parse_profile(profile)?,
+            ..Default::default()
+        },
+        budget_tokens,
+    })
+}
+
+fn list_rank<'py>(
+    py: Python<'py>,
+    rank: Option<rr_core::ListRank>,
+) -> PyResult<Option<Bound<'py, PyDict>>> {
+    rank.map(|r| {
+        let d = PyDict::new(py);
+        d.set_item("rank", r.rank)?;
+        d.set_item("score", r.score)?;
+        Ok(d)
+    })
+    .transpose()
+}
+
+fn hit_trace<'py>(py: Python<'py>, t: rr_core::HitTrace) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("vector", list_rank(py, t.vector)?)?;
+    d.set_item("bm25", list_rank(py, t.bm25)?)?;
+    d.set_item("fused_rank", t.fused_rank)?;
+    Ok(d)
+}
+
+/// `"ran"`, or why the stage did not run.
+fn stage(s: rr_core::Stage) -> &'static str {
+    use rr_core::{Off, Stage};
+    match s {
+        Stage::Ran => "ran",
+        Stage::Off(Off::ZeroWeight) => "zero weight",
+        Stage::Off(Off::NoModel) => "no model",
+        Stage::Off(Off::FastProfile) => "fast profile",
+        Stage::Off(Off::ZeroDepth) => "zero depth",
+        Stage::Off(Off::NothingToRank) => "nothing to rank",
+    }
+}
+
+fn query_trace<'py>(py: Python<'py>, q: &rr_core::QueryTrace) -> PyResult<Bound<'py, PyDict>> {
+    let filter = PyDict::new(py);
+    filter.set_item("recorded_from", q.filter.recorded.from)?;
+    filter.set_item("recorded_to", q.filter.recorded.to)?;
+    filter.set_item("event_from", q.filter.event.from)?;
+    filter.set_item("event_to", q.filter.event.to)?;
+    let ms = PyDict::new(py);
+    ms.set_item("encode", q.ms.encode)?;
+    ms.set_item("filter", q.ms.filter)?;
+    ms.set_item("vector", q.ms.vector)?;
+    ms.set_item("bm25", q.ms.bm25)?;
+    ms.set_item("fuse", q.ms.fuse)?;
+    ms.set_item("rerank", q.ms.rerank)?;
+    ms.set_item("pack", q.ms.pack)?;
+    ms.set_item("total", q.ms.total)?;
+    let d = PyDict::new(py);
+    d.set_item("w_vector", q.w_vector)?;
+    d.set_item("w_bm25", q.w_bm25)?;
+    d.set_item("rrf_k", q.rrf_k)?;
+    d.set_item(
+        "aggregation",
+        match q.aggregation {
+            rr_core::config::Aggregation::Max => "max",
+            rr_core::config::Aggregation::Top2 => "top2",
+        },
+    )?;
+    d.set_item(
+        "profile",
+        match q.profile {
+            rr_core::Profile::Quality => "quality",
+            rr_core::Profile::Fast => "fast",
+        },
+    )?;
+    d.set_item("filter", filter)?;
+    d.set_item("eligible_chunks", q.eligible_chunks)?;
+    d.set_item("vector_candidates", q.vector_candidates)?;
+    d.set_item("bm25_candidates", q.bm25_candidates)?;
+    d.set_item("vector", stage(q.vector))?;
+    d.set_item("bm25", stage(q.bm25))?;
+    d.set_item("rerank", stage(q.rerank))?;
+    d.set_item("ms", ms)?;
+    Ok(d)
+}
+
 /// An engine over one store directory. Holds the store lock until `close()` or the end of a
 /// `with` block.
 #[pyclass(name = "Engine", module = "recallrealm")]
@@ -161,26 +274,73 @@ impl PyEngine {
         event_to: Option<i64>,
         profile: Option<&str>,
     ) -> PyResult<Vec<String>> {
-        let profile = parse_profile(profile)?;
-        let filter = rr_core::SearchFilter {
-            recorded: rr_core::TimeRange {
-                from: recorded_from,
-                to: recorded_to,
-            },
-            event: rr_core::TimeRange {
-                from: event_from,
-                to: event_to,
-            },
-        };
-        let opts = rr_core::SearchOptions { filter, profile };
+        let opts = search_options(recorded_from, recorded_to, event_from, event_to, profile)?;
         self.with(|e| e.search_opts(namespace, query, k, query_time, &opts))
             .map(|hits| hits.into_iter().map(|h| h.source).collect())
+    }
+
+    /// [`search`](Self::search) with how it was answered:
+    /// `{"hits": [{"source", "score", "rerank", "trace"}], "query": {...}}`. A hit's `trace` has
+    /// `vector` and `bm25` (`{"rank", "score"}`, or `None` if not in that list) and
+    /// `fused_rank`. In `query`, `vector`, `bm25` and `rerank` are `"ran"` or why not, and `ms`
+    /// holds the time of each stage.
+    #[pyo3(signature = (namespace, query, k, query_time="", recorded_from=None, recorded_to=None, event_from=None, event_to=None, profile=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn search_traced<'py>(
+        &self,
+        py: Python<'py>,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+        recorded_from: Option<i64>,
+        recorded_to: Option<i64>,
+        event_from: Option<i64>,
+        event_to: Option<i64>,
+        profile: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let opts = search_options(recorded_from, recorded_to, event_from, event_to, profile)?;
+        let traced = self.with(|e| e.search_traced(namespace, query, k, query_time, &opts))?;
+        let hits = traced
+            .hits
+            .into_iter()
+            .map(|h| {
+                let d = PyDict::new(py);
+                d.set_item("source", h.source)?;
+                d.set_item("score", h.score)?;
+                d.set_item("rerank", h.rerank)?;
+                d.set_item("trace", hit_trace(py, h.trace)?)?;
+                Ok(d)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let d = PyDict::new(py);
+        d.set_item("hits", hits)?;
+        d.set_item("query", query_trace(py, &traced.query)?)?;
+        Ok(d)
+    }
+
+    /// [`pack`](Self::pack) as one string of quoted data to hand to an AI: a
+    /// `<recalled_memory>` block in which every line of stored text starts with `> `. The token
+    /// budget counts passage text only.
+    #[pyo3(signature = (namespace, query, budget_tokens=None, query_time="", profile=None))]
+    fn pack_quoted(
+        &self,
+        namespace: &str,
+        query: &str,
+        budget_tokens: Option<usize>,
+        query_time: &str,
+        profile: Option<&str>,
+    ) -> PyResult<String> {
+        let opts = pack_options(budget_tokens, profile)?;
+        self.with(|e| e.pack(namespace, query, query_time, &opts))
+            .map(|packed| packed.quoted())
     }
 
     /// The best verbatim evidence for `query` within `budget_tokens` (`None` uses
     /// `retrieval.budget_tokens`): a list of passages, each a dict with `source`, `start` and
     /// `end` (byte offsets in the source's normalised text), `text`, `tokens`
-    /// (`ceil(chars / 4)`), `score` and `rerank` (`None` if not reranked).
+    /// (`ceil(chars / 4)`), `score`, `rerank` (`None` if not reranked) and `trace`: `hit` (as
+    /// in [`search_traced`](Self::search_traced)), `source_rank`, `chunk_rank` and `chunks`.
     #[pyo3(signature = (namespace, query, budget_tokens=None, query_time="", profile=None))]
     fn pack<'py>(
         &self,
@@ -191,13 +351,7 @@ impl PyEngine {
         query_time: &str,
         profile: Option<&str>,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        let opts = rr_core::PackOptions {
-            search: rr_core::SearchOptions {
-                profile: parse_profile(profile)?,
-                ..Default::default()
-            },
-            budget_tokens,
-        };
+        let opts = pack_options(budget_tokens, profile)?;
         let packed = self.with(|e| e.pack(namespace, query, query_time, &opts))?;
         packed
             .passages
@@ -211,6 +365,12 @@ impl PyEngine {
                 d.set_item("tokens", p.tokens)?;
                 d.set_item("score", p.score)?;
                 d.set_item("rerank", p.rerank)?;
+                let trace = PyDict::new(py);
+                trace.set_item("hit", hit_trace(py, p.trace.hit)?)?;
+                trace.set_item("source_rank", p.trace.source_rank)?;
+                trace.set_item("chunk_rank", p.trace.chunk_rank)?;
+                trace.set_item("chunks", p.trace.chunks)?;
+                d.set_item("trace", trace)?;
                 Ok(d)
             })
             .collect()
