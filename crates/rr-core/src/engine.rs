@@ -21,6 +21,7 @@ use crate::id::Namespace;
 use crate::models::{self, Embedder, EmbedderOptions, PairScorer, Reranker};
 use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
 use crate::pack;
+use crate::quote;
 use crate::redact;
 use crate::retrieval;
 use crate::store::Store;
@@ -85,6 +86,25 @@ pub struct Packed {
     pub passages: Vec<Passage>,
     /// Sum of the passages' tokens.
     pub tokens: usize,
+}
+
+impl Packed {
+    /// The passages as quoted data for an AI: a `<recalled_memory>` block in which every line of
+    /// stored text starts with `> ` and is otherwise byte for byte the passage (ADR-0012). Scores
+    /// and traces are left out. The token budget counts passage text only, not the wrapper.
+    pub fn quoted(&self) -> String {
+        let quotes: Vec<quote::Quote<'_>> = self
+            .passages
+            .iter()
+            .map(|p| quote::Quote {
+                source: &p.source,
+                start: p.start,
+                end: p.end,
+                text: &p.text,
+            })
+            .collect();
+        quote::render(&quotes)
+    }
 }
 
 /// A verbatim stretch of one source.

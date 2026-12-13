@@ -16,6 +16,7 @@ pub mod keyword;
 pub mod models;
 pub mod normalise;
 pub mod pack;
+mod quote;
 pub mod redact;
 pub mod retrieval;
 pub mod store;
