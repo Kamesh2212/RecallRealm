@@ -151,8 +151,10 @@ def test_search_profile_fast_equals_no_reranker(tmp_path):
             pass
         assert len(plain) == 3
         assert e.search("p", q, 5, profile="fast") == plain
-        with pytest.raises(Exception, match="ms-minilm"):
-            e.search("p", q, 5, profile="quality")
+        # A reranker that cannot load degrades to the fused order (#28).
+        assert e.search("p", q, 5, profile="quality") == plain
+        traced = e.search_traced("p", q, 5, profile="quality")["query"]
+        assert traced["rerank"] == "unavailable" and traced["notes"][0].startswith("rerank: ")
         with pytest.raises(ValueError, match="profile"):
             e.search("p", q, 5, profile="turbo")
     fast_cfg = {**reranked, "retrieval": {"profile": "fast"}}
@@ -201,3 +203,26 @@ def test_search_traced_and_pack_quoted(tmp_path):
         assert e.pack_quoted("p", "Lisbon", budget_tokens=1).startswith('<recalled_memory passages="0">')
         with pytest.raises(ValueError, match="profile"):
             e.pack_quoted("p", "Lisbon", profile="best")
+
+
+def test_search_traced_reports_degraded(tmp_path):
+    models = tmp_path / "models"
+    models.mkdir()
+    config = {"models": {"embedder": "bge-small", "reranker": None, "dir": str(models), "download": False}}
+    with recallrealm.Engine(str(tmp_path / "store"), config) as e:
+        e.ingest("p", [{"id": "s1", "text": "Lisbon in spring", "parts": ["Lisbon in spring"], "speakers": ["user"]}])
+        # The model is not installed: the re-embedding job fails and is retried later; BM25 is ready.
+        try:
+            while e.run_jobs():
+                pass
+        except Exception:
+            pass
+        traced = e.search_traced("p", "Lisbon", 5)
+        assert [h["source"] for h in traced["hits"]] == ["s1"]
+        query = traced["query"]
+        assert query["vector"] == "unavailable" and query["bm25"] == "ran"
+        assert query["vector_route"] is None and query["vector_stale"] >= 0
+        [note] = query["notes"]
+        assert note.startswith("vector: ") and "Lisbon" not in note
+        assert e.search("p", "Lisbon", 5) == ["s1"]
+        assert e.pack("p", "Lisbon")
