@@ -7,7 +7,8 @@ use std::path::Path;
 use rr_core::pack::estimate_tokens;
 use rr_core::vectors::Encoder;
 use rr_core::{
-    Config, Document, Engine, Hit, PackOptions, Packed, Profile, SearchFilter, SearchOptions,
+    Config, Document, Engine, Hit, ListRank, Off, PackOptions, Packed, Profile, SearchFilter,
+    SearchOptions, Stage, TimeRange, Traced,
 };
 
 const DIM: usize = 384;
@@ -410,6 +411,216 @@ fn rerank_off_paths_equal_fused() {
     assert!(with_opts.iter().all(|h| h.rerank.is_none()));
 }
 
+/// The place `source` has in `list`, worked out from the chunk candidates: a source scores its
+/// best chunk (the default aggregation) and sources are ranked by that score.
+fn expected_place(
+    list: &[(i64, f64)],
+    rows: &HashMap<i64, (String, String)>,
+    source: &str,
+) -> Option<ListRank> {
+    let mut best: Vec<(&str, f64)> = Vec::new();
+    for (rowid, score) in list {
+        let s = rows[rowid].0.as_str();
+        match best.iter_mut().find(|(b, _)| *b == s) {
+            Some(b) => b.1 = b.1.max(*score),
+            None => best.push((s, *score)),
+        }
+    }
+    best.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let i = best.iter().position(|&(s, _)| s == source)?;
+    Some(ListRank {
+        rank: i + 1,
+        score: best[i].1 as f32,
+    })
+}
+
+#[test]
+fn hit_trace_matches_hand_computed_ranks() {
+    let f = three_docs(|_| {});
+    let q = "lighthouse crimson";
+    let (vec, bm25) = f
+        .eng
+        .candidate_lists_with("personal", q, &SearchFilter::default(), &Fake)
+        .unwrap();
+    let all: Vec<i64> = vec.iter().chain(&bm25).map(|&(r, _)| r).collect();
+    let rows = chunk_rows(&f.eng, &all);
+    let hits = search(&f.eng, "personal", q, 10);
+    assert_eq!(hits.len(), 3);
+    for (i, h) in hits.iter().enumerate() {
+        assert_eq!(h.trace.fused_rank, i + 1);
+        assert_eq!(h.trace.vector, expected_place(&vec, &rows, &h.source));
+        assert_eq!(h.trace.bm25, expected_place(&bm25, &rows, &h.source));
+    }
+    // Only `a` has the query's words, so it alone is in both lists.
+    assert_eq!(hits[0].source, "a");
+    assert_eq!(hits[0].trace.bm25.unwrap().rank, 1);
+    assert!(hits.iter().all(|h| h.trace.vector.is_some()));
+    assert!(hits[1..].iter().all(|h| h.trace.bm25.is_none()));
+}
+
+/// Scores passages in increasing order, so reranking reverses the head.
+struct Reverses;
+
+impl PairScorer for Reverses {
+    fn score(&self, _query: &str, passages: &[&str]) -> rr_core::Result<Vec<f32>> {
+        Ok((0..passages.len()).map(|i| i as f32).collect())
+    }
+}
+
+#[test]
+fn hit_trace_fused_rank_survives_rerank() {
+    let (f, _) = memo_docs(|c| c.retrieval.rerank_depth = 12);
+    let base = search(&f.eng, "personal", "memo", 12);
+    let hits = reranked(&f.eng, 12, &Reverses, None);
+    for (i, h) in hits.iter().enumerate() {
+        assert_eq!(h.trace.fused_rank, 12 - i);
+        assert_eq!(h.trace, base[11 - i].trace);
+    }
+}
+
+#[test]
+fn zero_weight_list_has_no_rank() {
+    let f = three_docs(|c| c.retrieval.w_vector = 0.0);
+    let hits = search(&f.eng, "personal", A, 10);
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|h| h.trace.vector.is_none()));
+    assert!(hits.iter().all(|h| h.trace.bm25.is_some()));
+
+    let f = three_docs(|c| c.retrieval.w_bm25 = 0.0);
+    let hits = search(&f.eng, "personal", A, 10);
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|h| h.trace.bm25.is_none()));
+    assert!(hits.iter().all(|h| h.trace.vector.is_some()));
+}
+
+fn traced(eng: &Engine, query: &str, k: usize, opts: &SearchOptions) -> Traced {
+    eng.search_traced("personal", query, k, "", opts).unwrap()
+}
+
+/// [`traced`] with the fake encoder, for stores with vectors.
+fn traced_fake(
+    eng: &Engine,
+    query: &str,
+    k: usize,
+    opts: &SearchOptions,
+    scorer: Option<&dyn PairScorer>,
+) -> Traced {
+    eng.search_traced_with("personal", query, k, "", &Fake, scorer, opts)
+        .unwrap()
+}
+
+#[test]
+fn query_trace_reports_skipped_stages() {
+    let mut f = open_with(|c| c.models.embedder = None);
+    f.eng.ingest("personal", &[doc("a", A)]).unwrap();
+    while f.eng.run_jobs().unwrap().done > 0 {}
+
+    let q = traced(&f.eng, "lighthouse", 5, &SearchOptions::default()).query;
+    assert_eq!(q.vector, Stage::Off(Off::NoModel));
+    assert_eq!(q.bm25, Stage::Ran);
+    assert_eq!(q.rerank, Stage::Off(Off::NoModel));
+    assert_eq!((q.vector_candidates, q.bm25_candidates), (0, 1));
+    assert_eq!(q.eligible_chunks, None);
+    assert_eq!(
+        (q.ms.encode, q.ms.vector, q.ms.rerank, q.ms.pack),
+        (0.0, 0.0, 0.0, 0.0)
+    );
+    assert!(q.ms.total > 0.0);
+
+    let fast = SearchOptions {
+        profile: Some(Profile::Fast),
+        ..Default::default()
+    };
+    let q = traced(&f.eng, "lighthouse", 5, &fast).query;
+    assert_eq!(q.profile, Profile::Fast);
+    assert_eq!(q.rerank, Stage::Off(Off::FastProfile));
+
+    let none = traced(&f.eng, "lighthouse", 0, &SearchOptions::default());
+    assert!(none.hits.is_empty());
+    assert_eq!(none.query.bm25, Stage::Off(Off::NothingToRank));
+    assert_eq!(none.query.vector, Stage::Off(Off::NoModel));
+    assert_eq!(none.query.bm25_candidates, 0);
+
+    let f = three_docs(|c| {
+        c.retrieval.w_bm25 = 0.0;
+        c.retrieval.rerank_depth = 0;
+    });
+    let q = traced_fake(&f.eng, "  ", 5, &SearchOptions::default(), None).query;
+    assert_eq!(q.vector, Stage::Off(Off::NothingToRank));
+    assert_eq!(q.bm25, Stage::Off(Off::ZeroWeight));
+    assert_eq!(q.rerank, Stage::Off(Off::ZeroDepth));
+}
+
+#[test]
+fn query_trace_reports_filter_and_count() {
+    let f = three_docs(|c| c.retrieval.rerank_depth = 2);
+    let filter = SearchFilter {
+        recorded: TimeRange {
+            from: Some(0),
+            to: None,
+        },
+        ..Default::default()
+    };
+    let opts = SearchOptions {
+        filter,
+        ..Default::default()
+    };
+    let scorer = Prefers::new("tomatoes");
+    let q = traced_fake(&f.eng, "lighthouse", 5, &opts, Some(&scorer)).query;
+    assert_eq!(q.filter, filter);
+    assert_eq!(q.eligible_chunks, Some(3));
+    assert_eq!((q.vector_candidates, q.bm25_candidates), (3, 1));
+    assert_eq!((q.vector, q.bm25), (Stage::Ran, Stage::Ran));
+    assert_eq!(q.rerank, Stage::Ran);
+    assert_eq!(q.profile, Profile::Quality);
+    assert_eq!(q.aggregation, f.eng.config().retrieval.aggregation);
+    assert_eq!(q.rrf_k, f.eng.config().retrieval.rrf_k);
+    assert_eq!((q.w_vector, q.w_bm25), (1.0, 1.0));
+
+    // A window in the past keeps nothing.
+    let past = SearchOptions {
+        filter: SearchFilter {
+            recorded: TimeRange {
+                from: None,
+                to: Some(1),
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let got = traced_fake(&f.eng, "lighthouse", 5, &past, Some(&scorer));
+    assert!(got.hits.is_empty());
+    assert_eq!(got.query.eligible_chunks, Some(0));
+    assert_eq!(got.query.rerank, Stage::Off(Off::NothingToRank));
+}
+
+#[test]
+fn search_traced_hits_equal_search_opts() {
+    let f = three_docs(|_| {});
+    let scorer = Prefers::new("tomatoes");
+    let opts = SearchOptions::default();
+    for q in ["lighthouse crimson", "the garden meeting", "zeppelin"] {
+        let plain = f
+            .eng
+            .search_with_scorer("personal", q, 10, "", &Fake, &scorer, &opts)
+            .unwrap();
+        assert_eq!(traced_fake(&f.eng, q, 10, &opts, Some(&scorer)).hits, plain);
+    }
+
+    // The public entry points, without models.
+    let mut f = open_with(|c| c.models.embedder = None);
+    f.eng
+        .ingest("personal", &[doc("a", A), doc("c", C)])
+        .unwrap();
+    while f.eng.run_jobs().unwrap().done > 0 {}
+    let plain = f
+        .eng
+        .search_opts("personal", "lighthouse garden", 10, "", &opts)
+        .unwrap();
+    assert_eq!(plain.len(), 2);
+    assert_eq!(traced(&f.eng, "lighthouse garden", 10, &opts).hits, plain);
+}
+
 #[test]
 fn rerank_ties_keep_fused_order() {
     let (f, _) = memo_docs(|c| c.retrieval.rerank_depth = 10);
@@ -566,6 +777,34 @@ fn pack_respects_budget_on_real_store() {
         .pack_with("personal", "lighthouse", "", &opts, &Fake, None)
         .unwrap();
     assert!(packed.passages.is_empty());
+}
+
+#[test]
+fn passage_trace_counts_merged_chunks() {
+    let f = turn_docs(|_| {});
+    let packed = pack(&f.eng, "lighthouse boat", 2000);
+    let hits = search(&f.eng, "personal", "lighthouse boat", 50);
+    for p in &packed.passages {
+        let at = hits.iter().position(|h| h.source == p.source).unwrap();
+        assert_eq!(p.trace.source_rank, at + 1);
+        assert_eq!(p.trace.hit, hits[at].trace);
+        assert_eq!(p.trace.chunks, if p.source == "trip" { 3 } else { 1 });
+        assert!((1..=4).contains(&p.trace.chunk_rank), "{:?}", p.trace);
+    }
+    // The fused chunk list starts with the chunk that has the query's words, in `trip`.
+    let trip = packed.passages.iter().find(|p| p.source == "trip").unwrap();
+    assert_eq!(trip.trace.chunk_rank, 1);
+    assert_eq!(packed.query.vector, Stage::Ran);
+    assert!(packed.query.ms.total >= packed.query.ms.pack);
+    assert!(packed.query.ms.pack > 0.0);
+
+    // Unmerged, each passage is one chunk with its own place.
+    let f = turn_docs(|c| c.retrieval.merge_spans = false);
+    let packed = pack(&f.eng, "lighthouse boat", 2000);
+    let mut ranks: Vec<usize> = packed.passages.iter().map(|p| p.trace.chunk_rank).collect();
+    ranks.sort_unstable();
+    assert_eq!(ranks, [1, 2, 3, 4]);
+    assert!(packed.passages.iter().all(|p| p.trace.chunks == 1));
 }
 
 #[test]

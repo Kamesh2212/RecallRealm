@@ -16,18 +16,21 @@ pub mod keyword;
 pub mod models;
 pub mod normalise;
 pub mod pack;
+mod quote;
 pub mod redact;
 pub mod retrieval;
 pub mod store;
+pub mod trace;
 pub mod vectors;
 
 pub use config::{Config, Profile};
 pub use engine::{
     BuildProgress, Document, EmbedderStatus, Engine, Hit, PackOptions, Packed, Passage,
-    SearchOptions,
+    SearchOptions, Traced,
 };
 pub use error::{Error, Result};
 pub use filter::{SearchFilter, TimeRange};
+pub use trace::{HitTrace, ListRank, Off, PassageTrace, QueryTrace, Stage, StageMs};
 
 /// The engine version, as built.
 pub fn version() -> &'static str {

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
@@ -21,12 +22,14 @@ use crate::id::Namespace;
 use crate::models::{self, Embedder, EmbedderOptions, PairScorer, Reranker};
 use crate::normalise::{self, Builder, Format, Kind, Meta, Options, time};
 use crate::pack;
+use crate::quote;
 use crate::redact;
 use crate::retrieval;
 use crate::store::Store;
 use crate::store::delete;
 use crate::store::ingest::JOB_UNINDEX;
 use crate::store::ingest::{self, Ingested};
+use crate::trace::{HitTrace, ListRank, Off, PassageTrace, QueryTrace, Stage, StageMs};
 use crate::vectors::{self, Encoder, Vectors};
 use crate::{jobs, keyword};
 
@@ -58,6 +61,8 @@ pub struct Hit {
     /// The cross-encoder's score when this source was reranked; `None` when reranking was off
     /// or the source fell below `retrieval.rerank_depth`.
     pub rerank: Option<f32>,
+    /// Where the source stood in each list and after fusion.
+    pub trace: HitTrace,
 }
 
 /// Per-search options for [`Engine::search_opts`].
@@ -67,6 +72,15 @@ pub struct SearchOptions {
     pub filter: SearchFilter,
     /// Overrides `retrieval.profile` for this search; `None` uses the configured one.
     pub profile: Option<Profile>,
+}
+
+/// The hits of a search and how it was answered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Traced {
+    /// As [`Engine::search_opts`] returns them.
+    pub hits: Vec<Hit>,
+    /// What ran, and how long it took.
+    pub query: QueryTrace,
 }
 
 /// Options for [`Engine::pack`].
@@ -79,12 +93,34 @@ pub struct PackOptions {
 }
 
 /// Evidence packed into a token budget (design §8.2 step 6).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Packed {
     /// In the order their first chunk was selected.
     pub passages: Vec<Passage>,
     /// Sum of the passages' tokens.
     pub tokens: usize,
+    /// How the underlying search was answered. It holds timings, so two packings of the same
+    /// store are compared by `passages` and `tokens`, not as a whole.
+    pub query: QueryTrace,
+}
+
+impl Packed {
+    /// The passages as quoted data for an AI: a `<recalled_memory>` block in which every line of
+    /// stored text starts with `> ` and is otherwise byte for byte the passage (ADR-0012). Scores
+    /// and traces are left out. The token budget counts passage text only, not the wrapper.
+    pub fn quoted(&self) -> String {
+        let quotes: Vec<quote::Quote<'_>> = self
+            .passages
+            .iter()
+            .map(|p| quote::Quote {
+                source: &p.source,
+                start: p.start,
+                end: p.end,
+                text: &p.text,
+            })
+            .collect();
+        quote::render(&quotes)
+    }
 }
 
 /// A verbatim stretch of one source.
@@ -104,6 +140,8 @@ pub struct Passage {
     pub score: f32,
     /// The cross-encoder's score of the source, as in [`Hit::rerank`].
     pub rerank: Option<f32>,
+    /// Where the source and the passage's chunks stood.
+    pub trace: PassageTrace,
 }
 
 /// Where a model change stands (#22).
@@ -127,13 +165,32 @@ pub struct BuildProgress {
 }
 
 /// A search's final hits and what produced them.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Ranked {
+    query: QueryTrace,
     hits: Vec<Hit>,
     vec_hits: Candidates,
     bm25_hits: Candidates,
     /// Source identity of every chunk in the two lists.
     source_of: HashMap<i64, String>,
+}
+
+fn elapsed_ms(start: Instant) -> f32 {
+    start.elapsed().as_secs_f32() * 1e3
+}
+
+/// Each source's place in an aggregated, cut list.
+fn places(list: &[(String, f64)]) -> HashMap<&str, ListRank> {
+    list.iter()
+        .enumerate()
+        .map(|(i, (source, score))| {
+            let rank = ListRank {
+                rank: i + 1,
+                score: *score as f32,
+            };
+            (source.as_str(), rank)
+        })
+        .collect()
 }
 
 /// One model's embedder and vectors.
@@ -644,6 +701,74 @@ impl Engine {
         )
     }
 
+    /// [`Engine::search_opts`] with how the search was answered.
+    pub fn search_traced(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+        opts: &SearchOptions,
+    ) -> Result<Traced> {
+        self.traced_by(
+            namespace,
+            query,
+            k,
+            query_time,
+            opts,
+            self.reranker.as_ref().map(|r| r as &dyn PairScorer),
+            |q| self.query_vector(q),
+        )
+    }
+
+    /// [`Engine::search_traced`] with query vectors from `encoder` and `scorer` in place of the
+    /// configured reranker (`None` does not rerank). For tests.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_traced_with(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+        encoder: &dyn Encoder,
+        scorer: Option<&dyn PairScorer>,
+        opts: &SearchOptions,
+    ) -> Result<Traced> {
+        self.traced_by(namespace, query, k, query_time, opts, scorer, |q| {
+            Ok(encoder.encode(&[q])?.pop().expect("one input"))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn traced_by(
+        &self,
+        namespace: &str,
+        query: &str,
+        k: usize,
+        query_time: &str,
+        opts: &SearchOptions,
+        scorer: Option<&dyn PairScorer>,
+        encode: impl FnOnce(&str) -> Result<Vec<f32>>,
+    ) -> Result<Traced> {
+        let start = Instant::now();
+        let mut found = self.ranked(
+            namespace,
+            query,
+            k,
+            query_time,
+            &opts.filter,
+            opts.profile,
+            scorer,
+            encode,
+        )?;
+        found.query.ms.total = elapsed_ms(start);
+        Ok(Traced {
+            hits: found.hits,
+            query: found.query,
+        })
+    }
+
     /// Like [`Engine::search_filtered`], with query vectors from `encoder` instead of the active
     /// model. For tests and tools that bring their own encoder (as [`Engine::run_jobs_with`] does).
     /// Never reranks; [`Engine::search_with_scorer`] does.
@@ -734,6 +859,7 @@ impl Engine {
         scorer: Option<&dyn PairScorer>,
         encode: impl FnOnce(&str) -> Result<Vec<f32>>,
     ) -> Result<Packed> {
+        let begin = Instant::now();
         let r = &self.config.retrieval;
         let found = self.ranked(
             namespace,
@@ -745,12 +871,8 @@ impl Engine {
             scorer,
             encode,
         )?;
+        let pack_start = Instant::now();
         let budget = opts.budget_tokens.unwrap_or(r.budget_tokens);
-        let rerank_of: HashMap<&str, Option<f32>> = found
-            .hits
-            .iter()
-            .map(|h| (h.source.as_str(), h.rerank))
-            .collect();
         let source_rank: HashMap<&str, usize> = found
             .hits
             .iter()
@@ -766,11 +888,14 @@ impl Engine {
             (r.w_bm25, rowids(&found.bm25_hits)),
         ];
         let reciprocal = |rank: usize| 1.0 / (r.rrf_k + rank as f32);
+        // Each chunk's place (0-based) in the fused chunk lists.
+        let mut chunk_rank: HashMap<i64, usize> = HashMap::new();
         let mut rel: Vec<(i64, f32)> = retrieval::fuse(&chunk_lists, r.rrf_k)
             .into_iter()
             .enumerate()
             .filter_map(|(crank, (rowid, _))| {
                 let srank = *source_rank.get(found.source_of.get(&rowid)?.as_str())?;
+                chunk_rank.insert(rowid, crank);
                 Some((rowid, reciprocal(srank) + reciprocal(crank)))
             })
             .collect();
@@ -796,6 +921,10 @@ impl Engine {
                     &Dictionary::None,
                 )?;
                 let source = &found.source_of[&first.rowid];
+                // Every candidate's source is a hit and has a fused chunk rank.
+                let srank = source_rank[source.as_str()];
+                let hit = &found.hits[srank];
+                let best_chunk = group.members.iter().map(|&c| chunk_rank[&cands[c].rowid]);
                 passages.push(Passage {
                     source: source.clone(),
                     start: group.start,
@@ -807,7 +936,13 @@ impl Engine {
                         .iter()
                         .map(|&c| cands[c].rel)
                         .fold(0.0, f32::max),
-                    rerank: rerank_of.get(source.as_str()).copied().flatten(),
+                    rerank: hit.rerank,
+                    trace: PassageTrace {
+                        hit: hit.trace,
+                        source_rank: srank + 1,
+                        chunk_rank: best_chunk.min().expect("a passage has a chunk") + 1,
+                        chunks: group.members.len(),
+                    },
                 });
             }
             let tokens = passages.iter().map(|p| p.tokens).sum();
@@ -818,7 +953,14 @@ impl Engine {
                 "{tokens} tokens over a budget of {budget}"
             );
             if tokens <= budget {
-                return Ok(Packed { passages, tokens });
+                let mut query = found.query;
+                query.ms.pack = elapsed_ms(pack_start);
+                query.ms.total = elapsed_ms(begin);
+                return Ok(Packed {
+                    passages,
+                    tokens,
+                    query,
+                });
             }
             let weakest = (0..members.len())
                 .min_by(|&a, &b| cands[members[a]].rel.total_cmp(&cands[members[b]].rel))
@@ -904,15 +1046,35 @@ impl Engine {
     ) -> Result<Ranked> {
         // Relative dates in `query_time` are routing, not filtering: not used yet.
         let _ = query_time;
+        let r = &self.config.retrieval;
+        let mut trace = self.query_trace(filter, profile);
+        // Why reranking is off, if the settings alone decide it.
+        let rerank_off = if trace.profile != Profile::Quality {
+            Some(Off::FastProfile)
+        } else if r.rerank_depth == 0 {
+            Some(Off::ZeroDepth)
+        } else if scorer.is_none() {
+            Some(Off::NoModel)
+        } else {
+            None
+        };
+        trace.rerank = Stage::Off(rerank_off.unwrap_or(Off::NothingToRank));
+        let nothing = |query| Ranked {
+            query,
+            hits: Vec::new(),
+            vec_hits: Vec::new(),
+            bm25_hits: Vec::new(),
+            source_of: HashMap::new(),
+        };
         if k == 0 {
             Namespace::new(namespace)?;
-            return Ok(Ranked::default());
+            return Ok(nothing(trace));
         }
-        let r = &self.config.retrieval;
-        let (vec_hits, bm25_hits) = self.lists(namespace, query, filter, encode)?;
+        let (vec_hits, bm25_hits) = self.lists(namespace, query, filter, encode, &mut trace)?;
         if vec_hits.is_empty() && bm25_hits.is_empty() {
-            return Ok(Ranked::default());
+            return Ok(nothing(trace));
         }
+        let start = Instant::now();
         let rowids: Vec<i64> = vec_hits
             .iter()
             .chain(&bm25_hits)
@@ -920,38 +1082,49 @@ impl Engine {
             .collect();
         let source_of = self.sources_of(namespace, &rowids)?;
         let cut = r.pool.max(k);
-        let ranked = |hits: &[(i64, f64)]| -> Vec<String> {
-            retrieval::aggregate(hits, &source_of, r.aggregation)
-                .into_iter()
-                .take(cut)
-                .map(|(source, _)| source)
-                .collect()
+        let ranked = |hits: &[(i64, f64)]| -> Vec<(String, f64)> {
+            let mut list = retrieval::aggregate(hits, &source_of, r.aggregation);
+            list.truncate(cut);
+            list
         };
-        let lists = [
-            (r.w_vector, ranked(&vec_hits)),
-            (r.w_bm25, ranked(&bm25_hits)),
+        // A list with weight 0 is not searched (`lists`), so it gives no rank here.
+        let (vec_ranked, bm25_ranked) = (ranked(&vec_hits), ranked(&bm25_hits));
+        let (vec_places, bm25_places) = (places(&vec_ranked), places(&bm25_ranked));
+        let trace_of = |source: &str, i: usize| HitTrace {
+            vector: vec_places.get(source).copied(),
+            bm25: bm25_places.get(source).copied(),
+            fused_rank: i + 1,
+        };
+        let names = |list: &[(String, f64)]| list.iter().map(|(s, _)| s.clone()).collect();
+        let lists: [(f32, Vec<String>); 2] = [
+            (r.w_vector, names(&vec_ranked)),
+            (r.w_bm25, names(&bm25_ranked)),
         ];
         let fused = retrieval::fuse(&lists, r.rrf_k);
+        trace.ms.fuse = elapsed_ms(start);
         let depth = r.rerank_depth.min(fused.len());
-        let scorer =
-            scorer.filter(|_| depth > 0 && profile.unwrap_or(r.profile) == Profile::Quality);
+        let scorer = scorer.filter(|_| rerank_off.is_none() && depth > 0);
         let Some(scorer) = scorer else {
             let hits = fused
                 .into_iter()
                 .take(k)
-                .map(|(source, score)| Hit {
+                .enumerate()
+                .map(|(i, (source, score))| Hit {
+                    trace: trace_of(&source, i),
                     source,
                     score,
                     rerank: None,
                 })
                 .collect();
             return Ok(Ranked {
+                query: trace,
                 hits,
                 vec_hits,
                 bm25_hits,
                 source_of,
             });
         };
+        let start = Instant::now();
         // The chunk lists are best first, so the first chunk seen of a source is its best: in
         // the vector list if it is there, else in the BM25 list (the harness's rule).
         let mut passage_of: HashMap<&str, i64> = HashMap::with_capacity(depth);
@@ -987,18 +1160,52 @@ impl Engine {
         for i in order.into_iter().chain(depth..fused.len()).take(k) {
             let (source, score) = fused[i].take().expect("each index once");
             hits.push(Hit {
+                trace: trace_of(&source, i),
                 source,
                 score,
                 // Only head indices (< depth) have a score.
                 rerank: scores.get(i).copied(),
             });
         }
+        trace.rerank = Stage::Ran;
+        trace.ms.rerank = elapsed_ms(start);
         Ok(Ranked {
+            query: trace,
             hits,
             vec_hits,
             bm25_hits,
             source_of,
         })
+    }
+
+    /// The trace of a search before anything ran: the settings in effect, the lists off with
+    /// the reason the settings give, else [`Off::NothingToRank`] until they run.
+    fn query_trace(&self, filter: &SearchFilter, profile: Option<Profile>) -> QueryTrace {
+        let r = &self.config.retrieval;
+        let off = |weight: f32, model: bool| {
+            Stage::Off(if weight == 0.0 {
+                Off::ZeroWeight
+            } else if !model {
+                Off::NoModel
+            } else {
+                Off::NothingToRank
+            })
+        };
+        QueryTrace {
+            w_vector: r.w_vector,
+            w_bm25: r.w_bm25,
+            rrf_k: r.rrf_k,
+            aggregation: r.aggregation,
+            profile: profile.unwrap_or(r.profile),
+            filter: *filter,
+            eligible_chunks: None,
+            vector_candidates: 0,
+            bm25_candidates: 0,
+            vector: off(r.w_vector, self.models.is_some()),
+            bm25: off(r.w_bm25, true),
+            rerank: Stage::Off(Off::NothingToRank),
+            ms: StageMs::default(),
+        }
     }
 
     /// The stored text of each chunk in `rowids`, by rowid; chunks that no longer exist are
@@ -1043,9 +1250,9 @@ impl Engine {
         filter: &SearchFilter,
         encoder: &dyn Encoder,
     ) -> Result<(Candidates, Candidates)> {
-        self.lists(namespace, query, filter, |q| {
-            Ok(encoder.encode(&[q])?.pop().expect("one input"))
-        })
+        let encode = |q: &str| Ok(encoder.encode(&[q])?.pop().expect("one input"));
+        let mut unused = self.query_trace(filter, None);
+        self.lists(namespace, query, filter, encode, &mut unused)
     }
 
     /// The vector and BM25 candidate lists, each filtered inside its own search (#24).
@@ -1055,6 +1262,7 @@ impl Engine {
         query: &str,
         filter: &SearchFilter,
         encode: impl FnOnce(&str) -> Result<Vec<f32>>,
+        trace: &mut QueryTrace,
     ) -> Result<(Candidates, Candidates)> {
         Namespace::new(namespace)?;
         if query.trim().is_empty() {
@@ -1064,10 +1272,14 @@ impl Engine {
         let n = r.chunk_candidates;
         // Encoded before the lock, so the embedder never runs while the filter table is held.
         let query_vec = if self.models.is_some() && r.w_vector != 0.0 {
-            Some(encode(query)?)
+            let start = Instant::now();
+            let vector = encode(query)?;
+            trace.ms.encode = elapsed_ms(start);
+            Some(vector)
         } else {
             None
         };
+        let start = Instant::now();
         // Held for both lists. Lock order: chunk_meta, then a vector slot or keyword_docs.
         let mut guard = self
             .chunk_meta
@@ -1079,21 +1291,34 @@ impl Engine {
             return Ok((Vec::new(), Vec::new()));
         };
         let accept = |rowid: i64| meta.accepts(rowid, ns_id, filter);
+        let count = query_vec.is_some().then(|| meta.count(ns_id, filter));
+        trace.eligible_chunks = count;
+        trace.ms.filter = elapsed_ms(start);
         // Lists run one after the other; parallel lists and time budgets are #29.
-        let vec_hits: Vec<(i64, f64)> = if let Some(q) = query_vec {
-            let count = meta.count(ns_id, filter);
-            self.vector_search_in(&q, n, Some((&accept, count)))?
+        let vec_hits: Vec<(i64, f64)> = if let Some((q, count)) = query_vec.zip(count) {
+            let start = Instant::now();
+            let hits: Candidates = self
+                .vector_search_in(&q, n, Some((&accept, count)))?
                 .into_iter()
                 .map(|h| (h.rowid, f64::from(h.score)))
-                .collect()
+                .collect();
+            trace.vector = Stage::Ran;
+            trace.ms.vector = elapsed_ms(start);
+            hits
         } else {
             Vec::new()
         };
         let bm25_hits = if r.w_bm25 != 0.0 {
-            self.keyword_list(namespace, query, n, &accept)?
+            let start = Instant::now();
+            let hits = self.keyword_list(namespace, query, n, &accept)?;
+            trace.bm25 = Stage::Ran;
+            trace.ms.bm25 = elapsed_ms(start);
+            hits
         } else {
             Vec::new()
         };
+        trace.vector_candidates = vec_hits.len();
+        trace.bm25_candidates = bm25_hits.len();
         Ok((vec_hits, bm25_hits))
     }
 
