@@ -141,6 +141,10 @@ pub struct Models {
     pub reranker: Option<String>,
     /// Unload models after this many idle seconds (ADR-0008); 0 keeps them loaded.
     pub idle_unload_secs: u64,
+    /// After a model fails to load or run, search does not call it again for this many seconds
+    /// (it answers without it); 0 retries on every search. Embedder and reranker back off
+    /// separately.
+    pub retry_secs: u64,
     /// Models directory; `None` uses `RR_MODELS_DIR` or the per-user default
     /// ([`crate::models::models_dir`]).
     pub dir: Option<String>,
@@ -226,6 +230,7 @@ impl Default for Models {
             embedder: Some("bge-small".into()),
             reranker: Some("ms-minilm".into()),
             idle_unload_secs: 300,
+            retry_secs: 30,
             dir: None,
             download: true,
             threads: 0,

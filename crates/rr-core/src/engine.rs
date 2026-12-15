@@ -1205,6 +1205,9 @@ impl Engine {
             bm25: off(r.w_bm25, true),
             rerank: Stage::Off(Off::NothingToRank),
             ms: StageMs::default(),
+            notes: Vec::new(),
+            vector_route: None,
+            vector_stale: 0,
         }
     }
 

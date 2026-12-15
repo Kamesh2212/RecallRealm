@@ -2,6 +2,7 @@
 
 use crate::config::{Aggregation, Profile};
 use crate::filter::SearchFilter;
+pub use crate::vectors::Route;
 
 /// A source's place in one candidate list.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,6 +51,9 @@ pub enum Off {
     /// There was nothing to search or rerank: `k = 0`, a blank query, an unknown namespace or
     /// no candidates.
     NothingToRank,
+    /// It was tried and failed (a model that cannot load, a damaged vector file), or it is
+    /// waiting out `models.retry_secs` after failing; the search answered without it.
+    Unavailable,
 }
 
 /// Whether a part of a search ran.
@@ -111,4 +115,12 @@ pub struct QueryTrace {
     pub rerank: Stage,
     /// Time taken.
     pub ms: StageMs,
+    /// One entry per stage that failed, `"<stage>: <error text>"`. Model and path text only:
+    /// never the query or stored text.
+    pub notes: Vec<String>,
+    /// Which route answered the vector list; `None` when it did not run.
+    pub vector_route: Option<Route>,
+    /// Chunks the vector list cannot see because the active model's vectors are behind (0 when
+    /// current).
+    pub vector_stale: usize,
 }
