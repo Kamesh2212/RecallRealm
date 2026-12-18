@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
-from rrbench import ci, run, splits
+from rrbench import ci, fetch, run, splits
 from rrbench.registry import make_system
 from rrbench.systems.recallrealm_sys import RecallRealmSystem
 
@@ -112,3 +113,19 @@ def test_missing_baseline_fails(stub_parts, capsys):
     stub_parts.write_text(json.dumps(values), encoding="utf-8")
     ci.main([])
     assert "PASSED" in capsys.readouterr().out
+
+
+def test_fetch_rejects_wrong_hash(tmp_path):
+    source = tmp_path / "source.json"
+    source.write_bytes(b"[]")
+    dest = tmp_path / "data" / "out.json"
+    with pytest.raises(SystemExit, match="expected 000"):
+        fetch.fetch(source.as_uri(), "0" * 64, dest)
+    assert list(dest.parent.iterdir()) == []
+
+    good = hashlib.sha256(b"[]").hexdigest()
+    fetch.fetch(source.as_uri(), good, dest)
+    assert dest.read_bytes() == b"[]"
+    # Present with the right hash: nothing is downloaded again.
+    source.unlink()
+    fetch.fetch(source.as_uri(), good, dest)
