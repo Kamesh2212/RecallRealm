@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
@@ -221,6 +221,19 @@ impl VectorModels {
     }
 }
 
+/// Index of the embedder in `Engine::failed`.
+const EMBEDDER: usize = 0;
+/// Index of the reranker in `Engine::failed`.
+const RERANKER: usize = 1;
+
+/// Whether a search may carry on without the stage that failed with `e` (#28): a model that
+/// cannot be found, verified or run (`Model`), a damaged derived file (`Corrupt`) or a model or
+/// vector file that cannot be read (`Io`: the store's own data is SQLite, which reports
+/// `Sqlite`). Store errors, invalid namespaces and config errors are not degraded.
+fn is_derived(e: &Error) -> bool {
+    matches!(e, Error::Model { .. } | Error::Corrupt(_) | Error::Io(_))
+}
+
 /// An open engine over one store.
 #[derive(Debug)]
 pub struct Engine {
@@ -232,6 +245,9 @@ pub struct Engine {
     keyword_docs: Mutex<keyword::DocTable>,
     /// Every chunk's namespace, liveness and times, for the hard filters (#24).
     chunk_meta: Mutex<ChunkMeta>,
+    /// When the embedder and the reranker last failed in a search, until one succeeds (#28):
+    /// `models.retry_secs` decides when each is tried again.
+    failed: Mutex<[Option<Instant>; 2]>,
     dir: PathBuf,
     _lock: File,
 }
@@ -306,6 +322,7 @@ impl Engine {
             reranker,
             keyword_docs: Mutex::new(keyword::DocTable::new()),
             chunk_meta: Mutex::new(ChunkMeta::new()),
+            failed: Mutex::new([None; 2]),
             dir,
             _lock: lock,
         };
@@ -384,7 +401,7 @@ impl Engine {
 
     /// Like [`Engine::vector_search`] with a query vector already encoded by the active model.
     pub fn vector_search_vec(&self, query: &[f32], k: usize) -> Result<Vec<vectors::Hit>> {
-        self.vector_search_in(query, k, None)
+        Ok(self.vector_search_in(query, k, None)?.0)
     }
 
     /// [`Engine::vector_search_vec`] among the chunks `filter` accepts, with their count (which
@@ -394,11 +411,66 @@ impl Engine {
         query: &[f32],
         k: usize,
         filter: Option<(vectors::Filter<'_>, usize)>,
-    ) -> Result<Vec<vectors::Hit>> {
+    ) -> Result<(Vec<vectors::Hit>, vectors::Route)> {
         match &self.models {
-            Some(m) => m.active.lock().search(query, k, filter),
-            None => Ok(Vec::new()),
+            Some(m) => m.active.lock().search_routed(query, k, filter),
+            None => Ok((Vec::new(), vectors::Route::Exact)),
         }
+    }
+
+    /// Seconds until a model that failed may be tried again, if it is still backing off.
+    fn backoff_left(&self, which: usize) -> Option<u64> {
+        let secs = self.config.models.retry_secs;
+        if secs == 0 {
+            return None;
+        }
+        let at = self.failed.lock().unwrap_or_else(|p| p.into_inner())[which]?;
+        let window = Duration::from_secs(secs);
+        let left = window.checked_sub(at.elapsed())?;
+        Some(left.as_secs_f64().ceil() as u64)
+    }
+
+    /// Records that a stage failed with `err` and starts its backoff; the note for the trace.
+    /// Logs once per failure, not once per search.
+    fn degrade(&self, which: usize, stage: &str, err: &Error) -> String {
+        let first = {
+            let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+            failed[which].replace(Instant::now()).is_none()
+        };
+        if first {
+            tracing::warn!(stage, error = %err, "stage unavailable, searching without it");
+        }
+        format!("{stage}: {err}")
+    }
+
+    /// The note for a stage skipped while its model backs off.
+    fn backoff_note(stage: &str, left: u64) -> String {
+        format!("{stage}: unavailable, retry in {left}s")
+    }
+
+    /// A stage that ran: clears its failure.
+    fn recover(&self, which: usize) {
+        let mut failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
+        if failed[which].take().is_some() {
+            tracing::info!(stage = which, "stage available again");
+        }
+    }
+
+    /// Chunks the active model's vectors have not reached (above their high-water mark).
+    fn stale_chunks(&self) -> Result<usize> {
+        let Some(m) = &self.models else {
+            return Ok(0);
+        };
+        let conn = self.store.conn();
+        let mark = vectors::high_water(conn, m.active.id)?;
+        if mark >= vectors::chunk_high_water(conn)? {
+            return Ok(0);
+        }
+        let n: i64 =
+            conn.query_row("SELECT count(*) FROM chunk WHERE rowid > ?1", [mark], |r| {
+                r.get(0)
+            })?;
+        Ok(n as usize)
     }
 
     /// The active model's vector for `query`.
@@ -1103,9 +1175,17 @@ impl Engine {
         let fused = retrieval::fuse(&lists, r.rrf_k);
         trace.ms.fuse = elapsed_ms(start);
         let depth = r.rerank_depth.min(fused.len());
-        let scorer = scorer.filter(|_| rerank_off.is_none() && depth > 0);
-        let Some(scorer) = scorer else {
-            let hits = fused
+        let mut scorer = scorer.filter(|_| rerank_off.is_none() && depth > 0);
+        if scorer.is_some()
+            && let Some(left) = self.backoff_left(RERANKER)
+        {
+            trace.rerank = Stage::Off(Off::Unavailable);
+            trace.notes.push(Self::backoff_note("rerank", left));
+            scorer = None;
+        }
+        // The fused order, unreranked: also the answer when the reranker fails.
+        let unreranked = |fused: Vec<(String, f32)>| -> Vec<Hit> {
+            fused
                 .into_iter()
                 .take(k)
                 .enumerate()
@@ -1115,7 +1195,10 @@ impl Engine {
                     score,
                     rerank: None,
                 })
-                .collect();
+                .collect()
+        };
+        let Some(scorer) = scorer else {
+            let hits = unreranked(fused);
             return Ok(Ranked {
                 query: trace,
                 hits,
@@ -1145,13 +1228,35 @@ impl Engine {
             .iter()
             .map(|r| texts.get(r).map_or("", String::as_str))
             .collect();
-        let scores = scorer.score(query, &passages)?;
-        if scores.len() != depth {
-            return Err(Error::Model {
-                model: "reranker".into(),
-                detail: format!("{} scores for {depth} passages", scores.len()),
-            });
-        }
+        let scored = scorer.score(query, &passages).and_then(|scores| {
+            if scores.len() == depth {
+                Ok(scores)
+            } else {
+                Err(Error::Model {
+                    model: "reranker".into(),
+                    detail: format!("{} scores for {depth} passages", scores.len()),
+                })
+            }
+        });
+        let scores = match scored {
+            Ok(scores) => {
+                self.recover(RERANKER);
+                scores
+            }
+            Err(e) if is_derived(&e) => {
+                trace.rerank = Stage::Off(Off::Unavailable);
+                trace.notes.push(self.degrade(RERANKER, "rerank", &e));
+                let hits = unreranked(fused);
+                return Ok(Ranked {
+                    query: trace,
+                    hits,
+                    vec_hits,
+                    bm25_hits,
+                    source_of,
+                });
+            }
+            Err(e) => return Err(e),
+        };
         // Stable sort: equal scores keep their fused order.
         let mut order: Vec<usize> = (0..depth).collect();
         order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
@@ -1205,6 +1310,9 @@ impl Engine {
             bm25: off(r.w_bm25, true),
             rerank: Stage::Off(Off::NothingToRank),
             ms: StageMs::default(),
+            notes: Vec::new(),
+            vector_route: None,
+            vector_stale: 0,
         }
     }
 
@@ -1271,13 +1379,27 @@ impl Engine {
         let r = &self.config.retrieval;
         let n = r.chunk_candidates;
         // Encoded before the lock, so the embedder never runs while the filter table is held.
-        let query_vec = if self.models.is_some() && r.w_vector != 0.0 {
-            let start = Instant::now();
-            let vector = encode(query)?;
-            trace.ms.encode = elapsed_ms(start);
-            Some(vector)
-        } else {
+        let vector_on = self.models.is_some() && r.w_vector != 0.0;
+        let query_vec = if !vector_on {
             None
+        } else if let Some(left) = self.backoff_left(EMBEDDER) {
+            trace.vector = Stage::Off(Off::Unavailable);
+            trace.notes.push(Self::backoff_note("vector", left));
+            None
+        } else {
+            let start = Instant::now();
+            match encode(query) {
+                Ok(vector) => {
+                    trace.ms.encode = elapsed_ms(start);
+                    Some(vector)
+                }
+                Err(e) if is_derived(&e) => {
+                    trace.vector = Stage::Off(Off::Unavailable);
+                    trace.notes.push(self.degrade(EMBEDDER, "vector", &e));
+                    None
+                }
+                Err(e) => return Err(e),
+            }
         };
         let start = Instant::now();
         // Held for both lists. Lock order: chunk_meta, then a vector slot or keyword_docs.
@@ -1297,14 +1419,24 @@ impl Engine {
         // Lists run one after the other; parallel lists and time budgets are #29.
         let vec_hits: Vec<(i64, f64)> = if let Some((q, count)) = query_vec.zip(count) {
             let start = Instant::now();
-            let hits: Candidates = self
-                .vector_search_in(&q, n, Some((&accept, count)))?
-                .into_iter()
-                .map(|h| (h.rowid, f64::from(h.score)))
-                .collect();
-            trace.vector = Stage::Ran;
-            trace.ms.vector = elapsed_ms(start);
-            hits
+            match self.vector_search_in(&q, n, Some((&accept, count))) {
+                Ok((found, route)) => {
+                    self.recover(EMBEDDER);
+                    trace.vector = Stage::Ran;
+                    trace.vector_route = Some(route);
+                    trace.ms.vector = elapsed_ms(start);
+                    found
+                        .into_iter()
+                        .map(|h| (h.rowid, f64::from(h.score)))
+                        .collect()
+                }
+                Err(e) if is_derived(&e) => {
+                    trace.vector = Stage::Off(Off::Unavailable);
+                    trace.notes.push(self.degrade(EMBEDDER, "vector", &e));
+                    Vec::new()
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             Vec::new()
         };
@@ -1317,6 +1449,9 @@ impl Engine {
         } else {
             Vec::new()
         };
+        if vector_on {
+            trace.vector_stale = self.stale_chunks()?;
+        }
         trace.vector_candidates = vec_hits.len();
         trace.bm25_candidates = bm25_hits.len();
         Ok((vec_hits, bm25_hits))

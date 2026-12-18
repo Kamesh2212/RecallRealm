@@ -152,6 +152,7 @@ fn stage(s: rr_core::Stage) -> &'static str {
         Stage::Off(Off::FastProfile) => "fast profile",
         Stage::Off(Off::ZeroDepth) => "zero depth",
         Stage::Off(Off::NothingToRank) => "nothing to rank",
+        Stage::Off(Off::Unavailable) => "unavailable",
     }
 }
 
@@ -196,6 +197,15 @@ fn query_trace<'py>(py: Python<'py>, q: &rr_core::QueryTrace) -> PyResult<Bound<
     d.set_item("bm25", stage(q.bm25))?;
     d.set_item("rerank", stage(q.rerank))?;
     d.set_item("ms", ms)?;
+    d.set_item("notes", q.notes.clone())?;
+    d.set_item(
+        "vector_route",
+        q.vector_route.map(|r| match r {
+            rr_core::trace::Route::Exact => "exact",
+            rr_core::trace::Route::Hnsw => "hnsw",
+        }),
+    )?;
+    d.set_item("vector_stale", q.vector_stale)?;
     Ok(d)
 }
 
