@@ -91,6 +91,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--tag", default="", help="label appended to the output file name")
     ap.add_argument("--split", default="dev", choices=["dev", "test", "all"],
                     help="question split (default dev); test and all need --release-gate")
+    ap.add_argument("--ids", default="", metavar="JSON",
+                    help="run only the instance ids in this JSON list; all must be in --split")
     ap.add_argument("--release-gate", action="store_true",
                     help="allow the held-out test split; use only for release-gate runs")
     ap.add_argument("--resume", default="", metavar="JSONL",
@@ -108,6 +110,13 @@ def main(argv: list[str] | None = None) -> None:
     system = make_system(args.system)
     loader = DATASETS[args.dataset]
     ids = splits.ids_for(args.dataset, args.split)
+    if args.ids:
+        wanted = set(json.loads(Path(args.ids).read_text(encoding="utf-8")))
+        if not wanted:
+            ap.error(f"--ids {args.ids} lists no ids")
+        if ids is not None and not wanted <= ids:
+            ap.error(f"--ids holds {len(wanted - ids)} ids outside the {args.split} split")
+        ids = wanted
     instances = loader(granularity=args.granularity, limit=args.limit, skip=args.skip, ids=ids)
 
     track = "-budget" if args.track == "budget" else ""
