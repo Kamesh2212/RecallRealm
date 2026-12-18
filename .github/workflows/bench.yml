@@ -64,7 +64,7 @@ jobs:
         run: uvx --from "maturin>=1.9,<2" maturin develop --uv --release -m ../crates/rr-py/Cargo.toml
       - name: Run the suite against the baseline
         working-directory: bench
-        run: uv run --no-sync python -m rrbench.ci --system "recallrealm:w_vector=0,rerank=none"
+        run: uv run --no-sync python -m rrbench.ci
       - if: always() && steps.models.outputs.cache-hit != 'true' && hashFiles('.rr-models/**') != ''
         uses: actions/cache/save@v4
         with:
