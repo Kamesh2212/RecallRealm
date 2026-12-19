@@ -1,0 +1,78 @@
+name: bench
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "bench/**"
+      - "Cargo.*"
+      - ".github/workflows/bench.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "bench/**"
+      - "Cargo.*"
+      - ".github/workflows/bench.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RR_MODELS_DIR: ${{ github.workspace }}/.rr-models
+
+jobs:
+  suite:
+    name: reduced suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - uses: astral-sh/setup-uv@v7
+      # Restore and save apart: a failing gate must not throw the downloads away.
+      - id: data
+        uses: actions/cache/restore@v4
+        with:
+          path: bench/data
+          key: bench-data-${{ hashFiles('bench/rrbench/fetch.py') }}
+      - id: models
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.RR_MODELS_DIR }}
+          key: bench-models-${{ hashFiles('crates/rr-core/src/models/catalogue.rs') }}
+      - name: Install the harness
+        working-directory: bench
+        run: uv sync --locked
+      - name: Fetch the datasets
+        working-directory: bench
+        run: uv run --no-sync python -m rrbench.fetch
+      - if: steps.data.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: bench/data
+          key: ${{ steps.data.outputs.cache-primary-key }}
+      - name: Build the engine into the bench venv
+        working-directory: bench
+        env:
+          VIRTUAL_ENV: .venv
+        run: uvx --from "maturin>=1.9,<2" maturin develop --uv --release -m ../crates/rr-py/Cargo.toml
+      - name: Run the suite against the baseline
+        working-directory: bench
+        run: uv run --no-sync python -m rrbench.ci
+      - if: always() && steps.models.outputs.cache-hit != 'true' && hashFiles('.rr-models/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.RR_MODELS_DIR }}
+          key: ${{ steps.models.outputs.cache-primary-key }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench/results/
+          if-no-files-found: warn

@@ -11,6 +11,8 @@ rrbench/
   splits.py          fixed dev/test split (splits.json, committed)
   metrics.py         recall_any / recall_frac / recall_all / NDCG / MRR, bootstrap, McNemar
   run.py             run one system on one benchmark â†’ per-query JSONL + summary JSON
+  ci.py              the reduced suite CI runs, and its regression gate (ci_suite.json)
+  fetch.py           pinned dataset downloads
   compare.py         paired comparison of runs (baseline first)
   corpus.py          seeded scale corpora (10k / 100k / 1M chunks) for latency, disk, RAM
   systems/
@@ -113,6 +115,25 @@ Summaries and `rrbench.compare` always report the primary metric, its R@1 and MR
 saturates on small haystacks and ranking is where systems differ. Runs from different splits are
 never compared. Every run also records `recall_all`, NDCG, query latency p50/p95/p99, ingest rate, peak RSS,
 store size on disk, and the machine description.
+
+## CI suite
+
+`.github/workflows/bench.yml` runs a reduced dev-split benchmark on every change to `crates/`,
+`bench/` or the Cargo files, with the engine's default settings:
+
+```
+.venv/Scripts/python -m rrbench.fetch     # pinned datasets into data/, checked by SHA-256
+.venv/Scripts/python -m rrbench.ci        # or --system "recallrealm:<opts>"
+```
+
+`ci_suite.json` fixes the suite: LoCoMo dialog on conv-26 and conv-30, and 100 LongMemEval-S dev
+questions (session) stratified by type and abstention. `rrbench.ci` fails when, against
+`ci_baseline.json`, the primary metric or MRR is more than 0.015 lower, search p95 is over 1.5 x,
+the suite's instance or query counts differ, or there is no baseline.
+
+The baseline is never updated automatically. To change it (a deliberate quality trade-off or a new
+suite), copy the JSON printed by the CI run into `ci_baseline.json` and get it reviewed. Take it
+from CI, not from a local machine: p95 depends on the hardware.
 
 ## Fairness rules
 

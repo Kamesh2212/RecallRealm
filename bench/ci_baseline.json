@@ -1,0 +1,18 @@
+{
+  "locomo": {
+    "instances": 2,
+    "queries": 302,
+    "metric": "recall_frac@10",
+    "primary": 0.7275,
+    "mrr": 0.5882,
+    "query_ms_p95": 513.77
+  },
+  "longmemeval": {
+    "instances": 100,
+    "queries": 100,
+    "metric": "recall_any@5",
+    "primary": 0.99,
+    "mrr": 0.9485,
+    "query_ms_p95": 923.6
+  }
+}

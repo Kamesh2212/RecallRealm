@@ -87,7 +87,7 @@ class RecallRealmSystem(MemorySystem):
         self.spec = spec
         self.overrides = parse_spec(spec)
         self.top_k = "pack=topk" in spec.split(",")
-        self.name = name or f"recallrealm[{spec}]"
+        self.name = name or (f"recallrealm[{spec}]" if spec else "recallrealm")
         self.engine = None
         self._config: dict | None = None
 
