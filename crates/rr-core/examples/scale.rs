@@ -677,16 +677,37 @@ fn main() -> Result<()> {
                 None if rerank => vec!["unfiltered".to_owned()],
                 None => VARIANTS.map(str::to_owned).to_vec(),
             };
+            let queries = args.number("queries", 1000);
+            // Finished runs are kept in a checkpoint, so a stopped measurement resumes
+            // where it was instead of starting over.
+            let checkpoint = work.join(if rerank {
+                "rerank.partial.json"
+            } else {
+                "measure.partial.json"
+            });
+            let mut done: Map<String, Value> = std::fs::read(&checkpoint)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .filter(|v| v["runs"] == runs && v["queries"] == queries)
+                .and_then(|v| v["done"].as_object().cloned())
+                .unwrap_or_default();
             let mut search = Map::new();
             for variant in &chosen {
-                let mut all = Vec::new();
-                for run in 1..=runs {
+                let mut all: Vec<Value> = done
+                    .get(variant)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for run in all.len() + 1..=runs {
                     let start = Instant::now();
                     all.push(child(&args, variant, rerank)?);
                     eprintln!(
                         "{variant} run {run}: {:.0} s",
                         start.elapsed().as_secs_f64()
                     );
+                    done.insert(variant.clone(), Value::Array(all.clone()));
+                    let saved = json!({"runs": runs, "queries": queries, "done": done});
+                    std::fs::write(&checkpoint, serde_json::to_string(&saved)?)?;
                 }
                 search.insert(
                     variant.clone(),
