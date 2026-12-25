@@ -624,6 +624,69 @@ fn embedder(config: &Config) -> Embedder {
     )
 }
 
+/// The finished search runs of a measurement that is not finished, so an interrupted one
+/// resumes where it was.
+pub struct Checkpoint {
+    path: PathBuf,
+    /// What a saved file must match to be resumed: the build, `runs` and `queries`.
+    stamp: Value,
+    done: Map<String, Value>,
+}
+
+impl Checkpoint {
+    /// Reads `path`, ignoring a file left by another build or with other `runs` or `queries`.
+    pub fn load(path: PathBuf, build: &str, runs: usize, queries: usize) -> Checkpoint {
+        let stamp = json!({"build": build, "runs": runs, "queries": queries});
+        let done = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .filter(|v| v["stamp"] == stamp)
+            .and_then(|v| v["done"].as_object().cloned())
+            .unwrap_or_default();
+        Checkpoint { path, stamp, done }
+    }
+
+    /// The runs of `variant`: the saved ones, then `run` for the rest, saving after each.
+    pub fn runs(
+        &mut self,
+        variant: &str,
+        runs: usize,
+        mut run: impl FnMut() -> Result<Value>,
+    ) -> Result<Vec<Value>> {
+        let mut all: Vec<Value> = self
+            .done
+            .get(variant)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for n in all.len() + 1..=runs {
+            let start = Instant::now();
+            all.push(run()?);
+            eprintln!("{variant} run {n}: {:.0} s", start.elapsed().as_secs_f64());
+            self.done
+                .insert(variant.to_owned(), Value::Array(all.clone()));
+            let saved = json!({"stamp": self.stamp, "done": self.done});
+            std::fs::write(&self.path, serde_json::to_string(&saved)?)?;
+        }
+        Ok(all)
+    }
+
+    /// Writes the finished measurement to `report_path` and removes the checkpoint.
+    pub fn finish(self, report_path: &Path, report: &Value) -> Result<()> {
+        std::fs::write(report_path, serde_json::to_string_pretty(report)?)?;
+        if self.path.exists() {
+            std::fs::remove_file(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
+/// A hash of this executable, which changes when the tool or the engine does.
+fn build_id() -> Result<String> {
+    let exe = std::fs::read(std::env::current_exe()?)?;
+    Ok(blake3::hash(&exe).to_hex().to_string())
+}
+
 /// `search_run` in a fresh process, so nothing is loaded or cached in it.
 fn child(args: &Args, variant: &str, rerank: bool) -> Result<Value> {
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
@@ -678,37 +741,12 @@ fn main() -> Result<()> {
                 None => VARIANTS.map(str::to_owned).to_vec(),
             };
             let queries = args.number("queries", 1000);
-            // Finished runs are kept in a checkpoint, so a stopped measurement resumes
-            // where it was instead of starting over.
-            let checkpoint = work.join(if rerank {
-                "rerank.partial.json"
-            } else {
-                "measure.partial.json"
-            });
-            let mut done: Map<String, Value> = std::fs::read(&checkpoint)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .filter(|v| v["runs"] == runs && v["queries"] == queries)
-                .and_then(|v| v["done"].as_object().cloned())
-                .unwrap_or_default();
+            let stem = if rerank { "rerank" } else { "measure" };
+            let path = work.join(format!("{stem}.partial.json"));
+            let mut checkpoint = Checkpoint::load(path, &build_id()?, runs, queries);
             let mut search = Map::new();
             for variant in &chosen {
-                let mut all: Vec<Value> = done
-                    .get(variant)
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for run in all.len() + 1..=runs {
-                    let start = Instant::now();
-                    all.push(child(&args, variant, rerank)?);
-                    eprintln!(
-                        "{variant} run {run}: {:.0} s",
-                        start.elapsed().as_secs_f64()
-                    );
-                    done.insert(variant.clone(), Value::Array(all.clone()));
-                    let saved = json!({"runs": runs, "queries": queries, "done": done});
-                    std::fs::write(&checkpoint, serde_json::to_string(&saved)?)?;
-                }
+                let all = checkpoint.runs(variant, runs, || child(&args, variant, rerank))?;
                 search.insert(
                     variant.clone(),
                     json!({"median": median(&all), "runs": all}),
@@ -723,12 +761,7 @@ fn main() -> Result<()> {
             if !rerank {
                 report["writes"] = writes(&store, &work.join("scratch"), &corpus, config())?;
             }
-            let file = if rerank {
-                "rerank.json"
-            } else {
-                "measure.json"
-            };
-            std::fs::write(work.join(file), serde_json::to_string_pretty(&report)?)?;
+            checkpoint.finish(&work.join(format!("{stem}.json")), &report)?;
             report
         }
         other => panic!("unknown command {other:?}: ingest, build or measure"),

@@ -139,3 +139,62 @@ fn cache_hit_returns_identical_vectors() {
     assert!(first.iter().any(|v| cos(v, &made) > 0.95));
     assert_eq!(enc.counts(), (2, 2));
 }
+
+/// Runs two of a variant's runs, then fails as an interrupted measurement does.
+fn interrupted(path: &Path) {
+    let mut checkpoint = scale::Checkpoint::load(path.to_path_buf(), "build-a", 3, 10);
+    let mut calls = 0;
+    let stopped = checkpoint.runs("ns-0", 3, || {
+        calls += 1;
+        match calls {
+            3 => Err(std::io::Error::other("stopped").into()),
+            n => Ok(json!(n)),
+        }
+    });
+    assert!(stopped.is_err());
+}
+
+/// The runs a measurement by `build` returns, and how many it had to run.
+fn resumed(path: &Path, build: &str) -> (scale::Checkpoint, Vec<Value>, usize) {
+    let mut checkpoint = scale::Checkpoint::load(path.to_path_buf(), build, 3, 10);
+    let mut calls = 0;
+    let all = checkpoint
+        .runs("ns-0", 3, || {
+            calls += 1;
+            Ok(json!(10 + calls))
+        })
+        .unwrap();
+    (checkpoint, all, calls)
+}
+
+#[test]
+fn interrupted_measurement_resumes_with_the_same_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("measure.partial.json");
+    interrupted(&path);
+    let (_, all, calls) = resumed(&path, "build-a");
+    assert_eq!(all, [json!(1), json!(2), json!(11)]);
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn checkpoint_of_another_build_is_ignored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("measure.partial.json");
+    interrupted(&path);
+    let (_, all, calls) = resumed(&path, "build-b");
+    assert_eq!(all, [json!(11), json!(12), json!(13)]);
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn finished_measurement_leaves_no_checkpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("measure.partial.json");
+    let report = tmp.path().join("measure.json");
+    let (checkpoint, all, _) = resumed(&path, "build-a");
+    checkpoint.finish(&report, &json!(all)).unwrap();
+    assert!(report.exists() && !path.exists());
+    let (_, _, calls) = resumed(&path, "build-a");
+    assert_eq!(calls, 3, "the next measurement runs again");
+}
