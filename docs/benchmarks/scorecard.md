@@ -56,18 +56,18 @@ Built in phase 0. Each set has ground-truth evidence spans, so recall and precis
 
 ## 3. Performance
 
-| Measure | MemPalace | Target |
-|---|---|---|
-| Hook call latency p95 | measure (MemPalace budget: 500 ms) | ≤ 50 ms |
-| Synchronous ingest of one hook payload | — | ≤ 10 ms |
-| Wake-up context build | measure (MemPalace budget: 100 ms) | ≤ 30 ms |
-| Search p95 at 10k / 100k / 1M chunks, no reranker | measure | ≤ 20 / 50 / 100 ms |
-| Search p95 at 100k chunks, with reranker | measure | ≤ 150 ms |
-| Ingest throughput, CPU-only (chunks/s, L1 complete) | measure | higher than MemPalace |
-| Cold start of the daemon | measure | ≤ 300 ms excluding model load |
-| Index rebuild time per 100k chunks | measure | lower than MemPalace |
+| Measure | MemPalace | RecallRealm | Target |
+|---|---|---|---|
+| Hook call latency p95 | measure (MemPalace budget: 500 ms) | not built | ≤ 50 ms |
+| Synchronous ingest of one hook payload | — | 0.65 / 0.25 / 2.1 ms (engine `ingest`, 10k / 100k / 1M) | ≤ 10 ms |
+| Wake-up context build | measure (MemPalace budget: 100 ms) | not built | ≤ 30 ms |
+| Search p95 at 10k / 100k / 1M chunks, no reranker | 49 / 51 ms / not run | unfiltered 35 / 378 / 4,711 ms; worst variant 40 / 404 / 10,012 ms (**missed**) | ≤ 20 / 50 / 100 ms |
+| Search p95 at 100k chunks, with reranker | not run | 878 ms (**missed**) | ≤ 150 ms |
+| Ingest throughput, CPU-only (chunks/s, L1 complete) | 45.2 | 28.1 (**missed**) | higher than MemPalace |
+| Cold start of the daemon | measure | not built | ≤ 300 ms excluding model load |
+| Index rebuild time per 100k chunks | 5,606 s (re-embeds) | 2.4 s (reuses stored vectors) | lower than MemPalace |
 
-**Measured (engine).** Search p95 at 1M chunks, no reranker, vector stage only (full pipeline measured in #29): 3.1 ms unfiltered and about 74 ms worst filtered, against the target of ≤ 100 ms. Targets are unchanged. Source: [ADR-0003](../adr/0003-vector-index.md), implementation notes for #21.
+**Measured (engine), #29.** Warm p95, 1,000 queries, median of 5 runs, i5-13450HX laptop, CPU only. MemPalace searches its whole palace; RecallRealm searches one namespace. Targets are unchanged. Commands, per-stage times and causes: [FINDINGS](../../bench/FINDINGS.md), "Scale".
 
 ## 4. Efficiency
 
