@@ -1473,30 +1473,7 @@ impl Engine {
     /// belongs to its source's latest version. The candidate lists already hold only such
     /// chunks (#24); this maps them to sources and checks again against the store.
     fn sources_of(&self, namespace: &str, rowids: &[i64]) -> Result<HashMap<i64, String>> {
-        // Under SQLite's default limit of 999 bound parameters, with one for the namespace.
-        const BATCH: usize = 900;
-        let mut out = HashMap::with_capacity(rowids.len());
-        let conn = self.store.conn();
-        for batch in rowids.chunks(BATCH) {
-            let marks = vec!["?"; batch.len()].join(",");
-            let sql = format!(
-                "SELECT c.rowid, s.identity FROM chunk c JOIN source s ON s.id = c.source_id \
-                 WHERE s.namespace = ?1 AND c.rowid IN ({marks}) \
-                 AND s.version = (SELECT max(v.version) FROM source v \
-                                  WHERE v.namespace = ?1 AND v.identity = s.identity)"
-            );
-            let mut stmt = conn.prepare_cached(&sql)?;
-            let params = std::iter::once(rusqlite::types::Value::from(namespace.to_string()))
-                .chain(batch.iter().map(|&r| rusqlite::types::Value::from(r)));
-            let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (rowid, identity) = row?;
-                out.insert(rowid, identity);
-            }
-        }
-        Ok(out)
+        source_lookup(self.store.conn(), namespace, rowids)
     }
 
     /// Deletes a source and everything derived from it: every version, its text, spans, chunks,
@@ -1702,4 +1679,165 @@ fn document_source(doc: &Document) -> Result<normalise::Source> {
         );
     }
     Ok(b.finish(doc.id.clone(), Kind::Conversation, when))
+}
+
+/// The SQL of [`source_lookup`] for `n` chunk rowids: `?1` is the namespace, `?2..` the rowids.
+///
+/// It is `CROSS JOIN` on purpose. In SQLite that fixes the join order, so the candidate chunks
+/// (by integer primary key) drive it. With a plain `JOIN` the planner starts from `source` through
+/// its `(namespace, identity, version)` index, runs the `max(version)` subquery for every source in
+/// the namespace and only then probes `chunk`: search time grew with the store (#29). Do not
+/// "clean it up".
+fn source_lookup_sql(n: usize) -> String {
+    let marks = (0..n)
+        .map(|i| format!("?{}", i + 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "SELECT c.rowid, s.identity FROM chunk c CROSS JOIN source s ON s.id = c.source_id \
+         WHERE s.namespace = ?1 AND c.rowid IN ({marks}) \
+         AND s.version = (SELECT max(v.version) FROM source v \
+                          WHERE v.namespace = ?1 AND v.identity = s.identity)"
+    )
+}
+
+/// The identity of each chunk's source, for the chunks of `namespace` whose source is the latest
+/// version. Foreign-namespace, old-version and missing rowids are left out.
+fn source_lookup(
+    conn: &Connection,
+    namespace: &str,
+    rowids: &[i64],
+) -> Result<HashMap<i64, String>> {
+    // Under SQLite's default limit of 999 bound parameters, with one for the namespace.
+    const BATCH: usize = 900;
+    let mut out = HashMap::with_capacity(rowids.len());
+    for batch in rowids.chunks(BATCH) {
+        let mut stmt = conn.prepare_cached(&source_lookup_sql(batch.len()))?;
+        let params = std::iter::once(rusqlite::types::Value::from(namespace.to_string()))
+            .chain(batch.iter().map(|&r| rusqlite::types::Value::from(r)));
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (rowid, identity) = row?;
+            out.insert(rowid, identity);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::{Chars, Chunker};
+    use crate::normalise::{Format, Options, Source};
+
+    fn put(store: &Store, ns: &str, id: &str, body: &str) {
+        let src: Source =
+            normalise::normalise(Format::Text, id, body.as_bytes(), Options::default())
+                .expect("normalise")
+                .remove(0);
+        ingest::ingest(
+            store.conn(),
+            &Namespace::new(ns).unwrap(),
+            &src,
+            &Chunker {
+                max: 120,
+                overlap: 0,
+                measure: Chars,
+            },
+            &Dictionary::None,
+        )
+        .unwrap();
+    }
+
+    fn rowids(store: &Store, ns: &str, id: &str) -> Vec<i64> {
+        let mut st = store
+            .conn()
+            .prepare(
+                "SELECT c.rowid FROM chunk c JOIN source s ON s.id = c.source_id \
+                 WHERE s.namespace = ?1 AND s.identity = ?2 ORDER BY c.rowid",
+            )
+            .unwrap();
+        st.query_map([ns, id], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn source_lookup_is_driven_by_chunk_rowids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("memory.db")).unwrap();
+        for i in 0..300 {
+            put(
+                &store,
+                "ns",
+                &format!("src-{i}"),
+                &format!("note number {i}"),
+            );
+        }
+        // 700 rowids, like a real candidate set: a plain JOIN only goes wrong from a few hundred up.
+        let sql = source_lookup_sql(700);
+        let mut st = store
+            .conn()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let n = 700usize + 1;
+        let params: Vec<rusqlite::types::Value> = std::iter::once("ns".to_string().into())
+            .chain((1..n as i64).map(rusqlite::types::Value::from))
+            .collect();
+        let plan: Vec<String> = st
+            .query_map(rusqlite::params_from_iter(params), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let first = plan.first().expect("plan has steps");
+        assert!(
+            first.starts_with("SEARCH c ") && first.contains("INTEGER PRIMARY KEY"),
+            "chunk rowids must drive the lookup: {plan:?}"
+        );
+        for step in &plan {
+            let on_s = step.contains(" s ") || step.ends_with(" s");
+            assert!(
+                !(on_s && (step.contains("namespace") || step.starts_with("SCAN"))),
+                "source must not be searched or scanned by namespace: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_lookup_drops_foreign_old_and_missing_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("memory.db")).unwrap();
+        put(&store, "a", "keep", "kept text");
+        put(&store, "b", "other", "foreign text");
+        put(&store, "a", "rewritten", "first version text");
+        let old = rowids(&store, "a", "rewritten");
+        put(&store, "a", "rewritten", "second version text, changed");
+        let all = rowids(&store, "a", "rewritten");
+        let new: Vec<i64> = all.iter().copied().filter(|r| !old.contains(r)).collect();
+        assert!(!old.is_empty() && !new.is_empty());
+        let keep = rowids(&store, "a", "keep");
+        let foreign = rowids(&store, "b", "other");
+
+        let mut ask: Vec<i64> = [&keep, &foreign, &old, &new]
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        ask.push(9_999_999);
+        let got = source_lookup(store.conn(), "a", &ask).unwrap();
+
+        let mut want = HashMap::new();
+        for r in &keep {
+            want.insert(*r, "keep".to_string());
+        }
+        for r in &new {
+            want.insert(*r, "rewritten".to_string());
+        }
+        assert_eq!(got, want);
+    }
 }

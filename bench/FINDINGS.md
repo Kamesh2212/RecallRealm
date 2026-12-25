@@ -172,6 +172,37 @@ drawers/s (13,604 drawers in 301 s).
 **Reranker on (default config), 100k unfiltered:** warm p95 878 ms (p50 436, p99 1,071; cold p95
 875), peak RSS 619 MiB.
 
+### After the source-lookup fix (#29 part B1)
+
+`Engine::sources_of` now joins `chunk c CROSS JOIN source s`, so the candidate rowids drive the
+query (plan: `c` by primary key, `s` by primary key, then the `max(version)` subquery). Same
+machine, same stores, same `scale` tool (10k and 100k 5 runs, 1M 3 runs, rerank 3 runs). The
+"after" runs were made while the laptop was busier than for "before" (the untouched `encode`
+stage is 1.5 to 2 times slower), and the 100k run was paused and resumed once, so read the
+totals as an upper bound. Parity: LoCoMo dialog dev (997 queries) and LME-S session dev (251)
+return identical ranked lists to the old query: 0 queries differ.
+
+Warm p95 (ms), before to after; `fuse` is the stage that held the lookup:
+
+| Size | Variant | Total before | Total after | `fuse` before | `fuse` after | Largest stage now |
+|---|---|---|---|---|---|---|
+| 10k | unfiltered | 34.5 | 33.5 | 26.8 | 2.8 | `encode` 27.0 |
+| 10k | ns-0 | 39.6 | 21.9 | 30.2 | 2.3 | `encode` 15.4 |
+| 10k | window | 28.0 | 21.4 | 19.1 | 1.5 | `encode` 17.2 |
+| 100k | unfiltered | 377.8 | 64.3 | 343.1 | 2.4 | `vector` 41.2 |
+| 100k | ns-0 | 404.3 | 86.1 | 366.2 | 2.5 | `vector` 53.4 |
+| 100k | window | 347.6 | 34.0 | 332.8 | 1.7 | `bm25` 19.1 |
+| 100k | unfiltered, reranker | 878.1 | 892.9 | 351.9 | 1.6 | `rerank` 867.9 |
+| 1M | unfiltered | 4,711 | 339 | 4,591 | 11.0 | `bm25` 288 |
+| 1M | ns-0 | 10,012 | 517 | 9,739 | 12.4 | `bm25` 365 |
+| 1M | window | 4,525 | 268 | 4,445 | 5.7 | `bm25` 240 |
+
+`ns-tiny` did not use the lookup (`fuse` 0.2 to 0.8 ms before and after); its totals moved only
+with machine load. Cold p95 at 100k ns-0 was 434 ms (before 403): vector and encode spikes
+(p99 about 5 s) in the resumed run, not `fuse`. At 1M `fuse` is still 11 to 12 ms for the two
+big variants, a little over the 10 ms mark; the lookup now costs page reads. Not redesigned here.
+The reranker run: `rerank` is now the whole cost (868 ms of 893).
+
 ### Targets missed and the stage behind each
 
 | Target | Result | Stage |
@@ -185,7 +216,7 @@ drawers/s (13,604 drawers in 301 s).
   SQLite drives the join from `source` by namespace and scans all of the namespace, instead of
   starting from the candidate rowids. In a read-only test on the 100k store (Python sqlite 3.43,
   `ns-0`, 700 rowids), `chunk c CROSS JOIN source s` took 3.6 ms instead of 322 ms and returned
-  the same rows. Not fixed here; it is the next piece of work.
+  the same rows. Fixed in part B1, see "After the source-lookup fix".
 - With the reranker on, `rerank` alone is over the 150 ms target.
 - Met: synchronous ingest ≤ 10 ms at all sizes; rebuild time lower than MemPalace (see the
   caveat above).
