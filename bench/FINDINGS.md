@@ -85,6 +85,114 @@ LongMemEval-S, so the same dev/test split (251 dev questions).
 - The plain RAG run was stopped at 154 questions for a restart and resumed; the joined file
   covers exactly the 251 dev questions. `rrbench.run --resume` now does this directly.
 
+## Scale: latency and throughput at 10k / 100k / 1M chunks (#29)
+
+Measure only; no engine behaviour changed.
+
+**Machine.** Intel Core i5-13450HX (16 logical processors), 24 GB RAM, Windows 11 Home, CPU
+only, benchmark processes at below-normal priority. The laptop was not reserved for the
+benchmark: it may have been in use, and the run was paused and resumed several times. At 1M,
+single runs of the same variant varied a lot (`ns-0`: 10,685 to 15,639 s), so read the 1M
+figures as rough.
+
+**Commands** (`<corpora>` is `bench/data/corpora`, `<work>` a directory outside the repo):
+
+```
+cargo build --release -p rr-core --example scale
+scale ingest  --corpus <corpora>/corpus-10k --work <work>
+scale build   --corpus <corpora>/corpus-10k --work <work>          # also corpus-100k
+scale build   --corpus <corpora>/corpus-1m --work <work> --synthetic-misses
+scale measure --corpus <corpora>/corpus-<size> --work <work>       # 1000 queries, median of 5 runs
+scale measure --corpus <corpora>/corpus-100k --work <work> --rerank
+python bench/scripts/mempalace_scale.py ingest  --corpus <corpora>/corpus-<size> --work <work>
+python bench/scripts/mempalace_scale.py measure --corpus <corpora>/corpus-<size> --work <work>
+```
+
+**What was measured.** Chunks: 11,987 / 120,011 / 1,193,310. At 1M, 85.7% of the vectors are
+synthetic (a cached real vector plus noise), so the 1M figures are latency and size only, never
+recall. Queries are embedded by the real embedder inside the timed search. "Cold" is the first
+pass of a fresh process (the OS file cache is not dropped), "warm" the second. Variants:
+`unfiltered` (each query in its own namespace; there is no cross-namespace search), `ns-tiny`,
+`ns-0` (about half the store) and a time `window`. MemPalace 3.12.0 searches its whole palace
+with no filter, so it searches more than RecallRealm does.
+
+### Search latency, no reranker (ms)
+
+| Size | Variant | Eligible chunks | Cold p95 | Warm p50 | Warm p95 | Warm p99 | First search after open | Target p95 |
+|---|---|---|---|---|---|---|---|---|
+| 10k | unfiltered | 1,337 | 34.0 | 8.5 | 34.5 | 38.4 | 291 | ≤ 20, missed |
+| 10k | ns-tiny | 51 | 8.9 | 6.7 | 9.0 | 10.1 | 262 | met |
+| 10k | ns-0 | 5,951 | 38.8 | 35.0 | 39.6 | 41.4 | 288 | ≤ 20, missed |
+| 10k | window | 196 | 27.3 | 8.7 | 28.0 | 32.8 | 360 | ≤ 20, missed |
+| 100k | unfiltered | 13,381 | 378.6 | 32.1 | 377.8 | 396.0 | 720 | ≤ 50, missed |
+| 100k | ns-tiny | 48 | 19.6 | 10.2 | 19.5 | 22.8 | 342 | met |
+| 100k | ns-0 | 60,229 | 402.6 | 380.8 | 404.3 | 411.4 | 718 | ≤ 50, missed |
+| 100k | window | 1,890 | 347.0 | 25.0 | 347.6 | 364.4 | 697 | ≤ 50, missed |
+| 1M | unfiltered | 133,056 | 4,942 | 359 | 4,711 | 5,674 | 10,425 | ≤ 100, missed |
+| 1M | ns-tiny | 47 | 155 | 63 | 162 | 209 | 1,800 | ≤ 100, missed |
+| 1M | ns-0 | 598,894 | 8,904 | 5,249 | 10,012 | 16,140 | 11,271 | ≤ 100, missed |
+| 1M | window | 9,560 | 4,484 | 321 | 4,525 | 4,986 | 5,991 | ≤ 100, missed |
+| 10k | MemPalace | all | 49.5 | 42.1 | 49.3 | 52.1 | 1,992 | |
+| 100k | MemPalace | all | 52.3 | 43.5 | 50.9 | 54.7 | 2,295 | |
+
+### Warm p95 by stage (ms)
+
+| Size, variant | encode | filter | vector | bm25 | fuse | rerank |
+|---|---|---|---|---|---|---|
+| 10k unfiltered | 8.0 | 0.1 | 0.7 | 1.6 | 26.8 | |
+| 10k ns-0 | 9.3 | 0.1 | 0.8 | 1.7 | 30.2 | |
+| 100k unfiltered | 10.3 | 0.1 | 23.5 | 12.2 | 343.1 | |
+| 100k ns-0 | 11.1 | 0.1 | 26.5 | 12.9 | 366.2 | |
+| 1M unfiltered | 11.8 | 0.1 | 37.9 | 151.1 | 4,591 | |
+| 1M ns-tiny | 11.9 | 0.1 | 4.3 | 149.3 | 0.3 | |
+| 1M ns-0 | 16.2 | 0.1 | 86.6 | 225.3 | 9,739 | |
+| 100k unfiltered, reranker | 8.2 | 0.1 | 24.0 | 13.0 | 351.9 | 606.7 |
+
+### Store, open, writes
+
+| Measure | 10k | 100k | 1M |
+|---|---|---|---|
+| Open time | 19 ms | 211 ms | 3.0 s |
+| Peak RSS of the search process | 191 MiB | 387 MiB | 2,504 MiB |
+| Store on disk | 21 MB | 271 MB | 2.68 GB |
+| HNSW index rebuild | no index (below `hnsw_min`) | 2.4 s | 131 s |
+| Delete one source, p50 / p95 (5 deletes) | 144 / 304 ms | 849 / 973 ms | 18.9 / 29.3 s |
+| Synchronous `ingest` of one small document, p50 / p95 | 0.47 / 0.65 ms | 0.17 / 0.25 ms | 1.3 / 2.1 ms |
+| MemPalace store on disk | 103 MB | 1,025 MB | not run |
+| MemPalace rebuild (`repair`) | 555 s | 5,606 s | not run |
+
+The two rebuilds do **not** do the same work. RecallRealm rebuilds the HNSW index from the
+vectors already stored. MemPalace's `repair` reads every drawer's text and embeds it again, into
+a temporary collection and then into the rebuilt one.
+
+**Cold ingest throughput, corpus-10k (742 sources), real embedder:** RecallRealm 28.1 chunks/s
+(11,987 chunks in 426 s, of which the synchronous `ingest` calls took 0.75 s), MemPalace 45.2
+drawers/s (13,604 drawers in 301 s).
+
+**Reranker on (default config), 100k unfiltered:** warm p95 878 ms (p50 436, p99 1,071; cold p95
+875), peak RSS 619 MiB.
+
+### Targets missed and the stage behind each
+
+| Target | Result | Stage |
+|---|---|---|
+| Search p95 ≤ 20 / 50 / 100 ms | 40 / 404 / 10,012 ms (worst variant) | `fuse` |
+| Search p95 ≤ 100 ms at 1M, `ns-tiny` | 162 ms | `bm25` (149 ms) |
+| Search p95 at 100k with reranker ≤ 150 ms | 878 ms | `rerank` (607 ms) and `fuse` (352 ms) |
+| Ingest throughput higher than MemPalace | 28.1 vs 45.2 chunks/s | embedding jobs; chunk sizes differ (742 sources took 426 s vs 301 s) |
+
+- **Why `fuse` is slow:** it includes `Engine::sources_of` (`crates/rr-core/src/engine.rs`).
+  SQLite drives the join from `source` by namespace and scans all of the namespace, instead of
+  starting from the candidate rowids. In a read-only test on the 100k store (Python sqlite 3.43,
+  `ns-0`, 700 rowids), `chunk c CROSS JOIN source s` took 3.6 ms instead of 322 ms and returned
+  the same rows. Not fixed here; it is the next piece of work.
+- With the reranker on, `rerank` alone is over the 150 ms target.
+- Met: synchronous ingest ≤ 10 ms at all sizes; rebuild time lower than MemPalace (see the
+  caveat above).
+- Not built, so not measured: hook call latency, wake-up context build, daemon cold start.
+- Also seen: the engine stores no event time for a date without a time of day, so the tool
+  appends `T00:00:00Z` to the corpora's dates.
+
 ## Next
 
 - Remaining screening: bge-base (+BM25, +chunk=800, +rerankers).
