@@ -244,14 +244,41 @@ Warm p95 of the `bm25` stage (ms), and total search p95:
   the only added work in `run_jobs` is one `SELECT sum(docs) FROM kw_stat` per call. Measured now
   with the real model: 18.5 chunks/s (11,987 chunks, 649 s; the B1 baseline was 28.1 chunks/s,
   426 s). That gap is not from this change (no file, same code path, synchronous ingest 0.85 s as
-  before); embedding speed on this laptop varies with load, and the run was not repeated on
-  `main`. Treat the 28.1 figure as unconfirmed on today's machine state.
+  before); embedding speed on this laptop varies with load. An A/B run later (3 alternating
+  runs each, 854 chunks) gave 29.4 chunks/s before this change and 28.8 after, so it did not
+  slow ingest.
 - **Parity.** `postings_match_fts_after_random_changes` (random adds, rewrites, deletes,
   `run_jobs`, reopen, 3 namespaces, stop words on and off, filters that reject most chunks, ties
   at the k-th place) compares rowids and `f64::to_bits` with the FTS5 path. `postings_match_fts_on_locomo` (ignored,
   needs `RR_LOCOMO`): all 1,986 LoCoMo questions, 0 differ. The old Python-recipe test
   `recipe_parity_on_locomo` cannot run in this checkout (`bench/scripts/bm25_rank.py` is gone);
   the end-to-end rrbench dev-split comparison was not re-run.
+
+### Faster ingest: embedding batches (#29 part C)
+
+Embedding is about 99% of cold ingest. `Embedder::embed` ran batches of 32 texts sorted by byte
+length. It now tokenises a call's texts once, sorts them by token count and pads each batch of 4
+itself, the same way the tokenizer did. Same model, tokenisation, truncation and pooling.
+
+Every 14th source of corpus-10k (53 sources, 818 chunks), alternating runs, chunks/s:
+
+| Build | Run 1 | Run 2 |
+|---|---|---|
+| before (32, by bytes) | 26.6 | 28.3 |
+| by tokens, batch 8 | 44.2 | 48.2 |
+| by tokens, batch 6 | 43.7 | 48.6 |
+| by tokens, batch 4 | 51.4 | 51.5 |
+
+Full corpus-10k, one run each, back to back: RecallRealm 49.1 chunks/s (11,987 chunks in 244 s,
+synchronous `ingest` 0.71 s), MemPalace 3.12.0 42.0 drawers/s (13,604 drawers in 324 s). The
+chunk and drawer sizes differ, so total time is the fairer figure: 244 s against 324 s.
+
+- **Same vectors:** `batched_vectors_equal_one_at_a_time` (40 mixed texts, a CLS and a
+  mean-pooling model) requires cosine >= 0.999999 against one text at a time.
+- **Retrieval:** LoCoMo dialog dev (997 queries), `main` against this change: every metric is
+  identical (recall_frac@10 0.7375, recall_frac@1 0.4577, MRR 0.6028).
+- **Single query:** `scale search` on the 818-chunk store, 4 alternating runs each, `encode` p50
+  8.9 to 9.9 ms before and 8.7 to 9.3 ms after (cold), within noise.
 
 ### Targets missed and the stage behind each
 
@@ -260,7 +287,7 @@ Warm p95 of the `bm25` stage (ms), and total search p95:
 | Search p95 ≤ 20 / 50 / 100 ms | 40 / 404 / 10,012 ms (worst variant) | `fuse` |
 | Search p95 ≤ 100 ms at 1M, `ns-tiny` | 162 ms before part B2; 32 ms after | `bm25` (149 ms before, 1.0 ms after) |
 | Search p95 at 100k with reranker ≤ 150 ms | 878 ms | `rerank` (607 ms) and `fuse` (352 ms) |
-| Ingest throughput higher than MemPalace | 28.1 vs 45.2 chunks/s | embedding jobs; chunk sizes differ (742 sources took 426 s vs 301 s) |
+| Ingest throughput higher than MemPalace | 28.1 vs 45.2 chunks/s before part C; 49.1 vs 42.0 after (244 s vs 324 s), met | embedding jobs |
 
 - **Why `fuse` is slow:** it includes `Engine::sources_of` (`crates/rr-core/src/engine.rs`).
   SQLite drives the join from `source` by namespace and scans all of the namespace, instead of
