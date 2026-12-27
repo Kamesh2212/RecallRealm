@@ -203,12 +203,62 @@ with machine load. Cold p95 at 100k ns-0 was 434 ms (before 403): vector and enc
 big variants, a little over the 10 ms mark; the lookup now costs page reads. Not redesigned here.
 The reranker run: `rerank` is now the whole cost (868 ms of 893).
 
+### Keyword postings file (#29 part B2)
+
+`keyword.rrk` (ADR-0004, implementation note) replaces the per-occurrence FTS5 read in the `bm25`
+stage. Same stores and `scale` tool (100k 5 runs, 1M 3 runs, median); "before" is the FTS5 path.
+At 100k, before and after ran on the same laptop in the same session. At 1M, "before" is the
+part B1 run (busy laptop, `encode` 1.5 to 2 times slower), so read it as an upper bound. The
+"after" runs were quieter: `encode` p50 7.5 to 12.9 ms at 1M.
+
+Warm p95 of the `bm25` stage (ms), and total search p95:
+
+| Size | Variant | `bm25` before | `bm25` after | Total before | Total after |
+|---|---|---|---|---|---|
+| 100k | unfiltered | 31.7 | 1.1 | 85.9 | 47.6 |
+| 100k | ns-0 | 21.8 | 2.2 | 101.5 | 81.4 |
+| 100k | ns-tiny | 29.1 | 0.4 | 45.0 | 11.2 |
+| 100k | window | 25.9 | 2.3 | 47.1 | 24.4 |
+| 1M | unfiltered | 288 | 7.4 | 339 | 63.2 |
+| 1M | ns-0 | 365 | 20.6 (runs 35.7 / 20.1 / 20.6) | 517 | 127 |
+| 1M | ns-tiny | 149 | 1.0 | 162 | 32.3 |
+| 1M | window | 240 | 8.0 | 268 | 31.8 |
+
+- **Target (`bm25` p95 at 1M <= 20 ms):** met for unfiltered, ns-tiny and window. **ns-0 is
+  borderline: median 20.6 ms, one run 35.7**; `encode` p50 was 9.6 ms there, so the machine was
+  close to quiet. Reported as missed by a hair. The remaining cost is scoring about 550k
+  postings (p95) in a half-store namespace, not reading (read plus decode about 6 ms): the next
+  step would be top-k pruning (WAND/MaxScore), out of scope here.
+- **Total search at 1M** is still over the 100 ms target for ns-0 (127 ms): `vector` is now
+  the largest stage (87 ms), then `encode`.
+- **File and build.** 100k: 19.7 MB, 2.2 s inside `run_jobs`. 1M: 167 MB (380k terms), 26 s.
+  Peak RSS of the process with the build: 100k 241 vs 240 MB without, 1M 2,503 vs 2,502 MB, so
+  the build adds about 1 to 2 MB (it streams; the largest term's list is held). Open reads the
+  header and block index: 0.6 ms at 1M, about 100 KB resident, plus the tail (at most 10,000
+  chunks of postings).
+- **Delete one source** (`Engine::delete` now removes the file; the next `run_jobs` rebuilds it):
+  100k p50 1,043 to 883 ms; 1M p50 18.9 s (B1) to 17.5 s. A first version rewrote the file on
+  every delete (purge) and cost 5.6 s at 100k and 82 s at 1M; dropping it instead removed that.
+- **Ingest.** Synchronous ingest of one note, p50 0.28 to 0.17 ms (100k) and 7.2 to 0.57 ms
+  (1M, noisy). corpus-10k is under `keyword.postings_min` (20,000), so it never builds a file:
+  the only added work in `run_jobs` is one `SELECT sum(docs) FROM kw_stat` per call. Measured now
+  with the real model: 18.5 chunks/s (11,987 chunks, 649 s; the B1 baseline was 28.1 chunks/s,
+  426 s). That gap is not from this change (no file, same code path, synchronous ingest 0.85 s as
+  before); embedding speed on this laptop varies with load, and the run was not repeated on
+  `main`. Treat the 28.1 figure as unconfirmed on today's machine state.
+- **Parity.** `postings_match_fts_after_random_changes` (random adds, rewrites, deletes,
+  `run_jobs`, reopen, 3 namespaces, stop words on and off, filters that reject most chunks, ties
+  at the k-th place) compares rowids and `f64::to_bits` with the FTS5 path. `postings_match_fts_on_locomo` (ignored,
+  needs `RR_LOCOMO`): all 1,986 LoCoMo questions, 0 differ. The old Python-recipe test
+  `recipe_parity_on_locomo` cannot run in this checkout (`bench/scripts/bm25_rank.py` is gone);
+  the end-to-end rrbench dev-split comparison was not re-run.
+
 ### Targets missed and the stage behind each
 
 | Target | Result | Stage |
 |---|---|---|
 | Search p95 ≤ 20 / 50 / 100 ms | 40 / 404 / 10,012 ms (worst variant) | `fuse` |
-| Search p95 ≤ 100 ms at 1M, `ns-tiny` | 162 ms | `bm25` (149 ms) |
+| Search p95 ≤ 100 ms at 1M, `ns-tiny` | 162 ms before part B2; 32 ms after | `bm25` (149 ms before, 1.0 ms after) |
 | Search p95 at 100k with reranker ≤ 150 ms | 878 ms | `rerank` (607 ms) and `fuse` (352 ms) |
 | Ingest throughput higher than MemPalace | 28.1 vs 45.2 chunks/s | embedding jobs; chunk sizes differ (742 sources took 426 s vs 301 s) |
 

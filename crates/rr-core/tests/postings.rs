@@ -280,3 +280,73 @@ fn failures_in_a_build_leave_the_old_file_or_none() {
         assert!(!dir.path().join("keyword.rrk.tmp").exists());
     }
 }
+
+/// Every LoCoMo question, one namespace per conversation and one document per turn: the BM25
+/// list from the postings file (plus a tail) is the FTS5 list, rowids and score bits, for
+/// every query. Needs `RR_LOCOMO` (locomo10.json).
+#[test]
+#[ignore = "needs LoCoMo; set RR_LOCOMO"]
+fn postings_match_fts_on_locomo() {
+    let Ok(data) = std::env::var("RR_LOCOMO") else {
+        return;
+    };
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&data).unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.models.reranker = None;
+    cfg.models.embedder = None;
+    cfg.keyword.postings_min = 1000;
+    let mut eng = Engine::open(dir.path(), cfg.clone()).unwrap();
+    let mut queries = Vec::new();
+    for (n, sample) in raw.as_array().unwrap().iter().enumerate() {
+        let ns = format!("conv-{n}");
+        let conv = sample["conversation"].as_object().unwrap();
+        let mut keys: Vec<(u32, &String)> = conv
+            .keys()
+            .filter_map(|k| Some((k.strip_prefix("session_")?.parse().ok()?, k)))
+            .collect();
+        keys.sort();
+        let docs: Vec<Document> = keys
+            .iter()
+            .filter_map(|(_, k)| conv[*k].as_array())
+            .flatten()
+            .filter_map(|t| t["text"].as_str())
+            .filter(|t| !t.trim().is_empty())
+            .enumerate()
+            .map(|(i, t)| Document {
+                id: format!("t{i}"),
+                text: t.to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        eng.ingest(&ns, &docs).unwrap();
+        for q in sample["qa"].as_array().unwrap() {
+            if let Some(q) = q["question"].as_str() {
+                queries.push((ns.clone(), q.to_owned()));
+            }
+        }
+    }
+    eng.run_jobs().unwrap();
+    let conn = eng.store().conn();
+    let mut differ = 0;
+    for (ns, q) in &queries {
+        let got = eng.keyword_search(ns, q, 100).unwrap();
+        let want = keyword::search_with(
+            conn,
+            &mut DocTable::new(),
+            ns,
+            q,
+            100,
+            &cfg.keyword,
+            &|_| true,
+        )
+        .unwrap();
+        let bits = |v: &[(i64, f64)]| -> Vec<(i64, u64)> {
+            v.iter().map(|&(r, s)| (r, s.to_bits())).collect()
+        };
+        differ += usize::from(bits(&got) != bits(&want));
+    }
+    assert!(eng.keyword_postings_in_use(), "the file answered");
+    println!("{} queries, {differ} differ", queries.len());
+    assert_eq!(differ, 0);
+}
