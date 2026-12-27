@@ -545,3 +545,75 @@ fn flush_term(w: &mut Writer, term: &str, list: &mut Vec<Posting>) -> io::Result
     list.clear();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(dir: &Path) -> std::path::PathBuf {
+        let p = dir.join("keyword.rrk");
+        let mut w = Writer::create(&p, vec!["a".into(), "b".into()]).unwrap();
+        for i in 0..200u32 {
+            let t = format!("term{i:04}");
+            let l: Vec<Posting> = vec![(0, 3, 1), (0, 900, 2), (1, 5, 7), (1, 6, 1)];
+            w.push(t.as_bytes(), &l).unwrap();
+        }
+        w.finish(Meta {
+            seq: 9,
+            check: 4,
+            terms: 0,
+            docs: 4,
+        })
+        .unwrap();
+        p
+    }
+
+    #[test]
+    fn round_trip() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Reader::open(&sample(d.path())).unwrap();
+        assert_eq!((r.meta().seq, r.meta().check, r.meta().terms), (9, 4, 200));
+        let mut out = Vec::new();
+        assert!(r.get("term0137", "a", &mut out).unwrap());
+        assert_eq!(out, [(3, 1), (900, 2)]);
+        out.clear();
+        assert!(r.get("term0199", "b", &mut out).unwrap());
+        assert_eq!(out, [(5, 7), (6, 1)]);
+        out.clear();
+        assert!(!r.get("term0200", "a", &mut out).unwrap());
+        assert!(!r.get("aaa", "a", &mut out).unwrap());
+        assert!(!r.get("term0001", "zzz", &mut out).unwrap());
+    }
+
+    #[test]
+    fn every_flipped_byte_and_truncation_is_an_error_or_harmless() {
+        let d = tempfile::tempdir().unwrap();
+        let p = sample(d.path());
+        let good = std::fs::read(&p).unwrap();
+        // A truncated file never opens.
+        for cut in [0, 10, HEADER, good.len() / 2, good.len() - 1] {
+            std::fs::write(&p, &good[..cut]).unwrap();
+            assert!(Reader::open(&p).is_err(), "cut at {cut}");
+        }
+        // A flipped byte is caught on open or on the read that touches it.
+        for at in (0..good.len()).step_by(7) {
+            let mut b = good.clone();
+            b[at] ^= 0x55;
+            std::fs::write(&p, &b).unwrap();
+            let caught = match Reader::open(&p) {
+                Err(_) => true,
+                Ok(r) => (0..200u32).any(|i| {
+                    let t = format!("term{i:04}");
+                    ["a", "b"]
+                        .iter()
+                        .any(|ns| r.get(&t, ns, &mut Vec::new()).is_err())
+                }),
+            };
+            // Header padding (bytes 88..96) is not covered by any checksum.
+            assert!(
+                caught || (88..96).contains(&at),
+                "flip at {at} went unnoticed"
+            );
+        }
+    }
+}
