@@ -44,6 +44,7 @@ fn config(sqlite_copy: bool, models: &Path) -> Config {
     c.chunking.max_chars = 120;
     c.vectors.sqlite_copy = sqlite_copy;
     c.redaction.keep_originals = true;
+    c.keyword.postings_min = 1; // every store gets a keyword.rrk, so the scans cover it (#29)
     c
 }
 
@@ -258,6 +259,10 @@ fn deleting_a_source_leaves_no_trace_in_any_file() {
         let wins = windows(&needles);
         // The scan can see text at all: the keyword index holds it in the clear.
         assert!(!leaks(dir.path(), &wins).is_empty(), "scan finds nothing");
+        assert!(
+            leaks(dir.path(), &wins).contains(&"keyword.rrk".to_owned()),
+            "the postings file holds the terms before the delete"
+        );
         let before = keyword_rowids(&eng, &vwords[0]);
         assert!(!before.is_empty());
 
@@ -590,4 +595,64 @@ fn a_source_without_chunks_is_still_scrubbed() {
     assert!(eng.delete("personal", "blank").unwrap());
     assert_eq!(count(eng.store().conn(), "SELECT count(*) FROM source"), 0);
     assert_eq!(leaks(dir.path(), &windows(&[marker])), Vec::<String>::new());
+}
+
+#[test]
+fn a_delete_drops_the_postings_file_and_a_crash_before_that_is_finished_on_open() {
+    use rr_core::postings;
+    both(|copy| {
+        let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        let (a, awords) = convo("a", "a", 8);
+        let (b, bwords) = convo("b", "b", 8);
+        let (c, cwords) = convo("c", "c", 8);
+        eng.ingest("personal", &[a, b, c]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        let file = postings::path(dir.path());
+        assert!(file.exists());
+        let wins = windows(&awords);
+        assert!(leaks(dir.path(), &wins).contains(&"keyword.rrk".to_owned()));
+
+        // A normal delete drops the file; searches use FTS5 until the next run_jobs.
+        assert!(eng.delete("personal", "c").unwrap());
+        assert!(!file.exists());
+        assert_eq!(leaks(dir.path(), &windows(&cwords)), Vec::<String>::new());
+        assert!(
+            !eng.keyword_search("personal", &word("b", 0), 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!eng.keyword_postings_in_use());
+        eng.run_jobs_with(&Fake).unwrap();
+        assert!(file.exists());
+        assert!(
+            !eng.keyword_search("personal", &word("b", 0), 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(eng.keyword_postings_in_use());
+        drop(eng);
+
+        // The transaction commits, then the process dies before anything is removed. A build
+        // died too: its temp file holds terms as well.
+        let store = Store::open(dir.path().join("memory.db")).unwrap();
+        delete::delete_source(store.conn(), "personal", "a").unwrap();
+        drop(store);
+        std::fs::copy(&file, dir.path().join("keyword.rrk.tmp")).unwrap();
+        assert!(leaks(dir.path(), &wins).contains(&"keyword.rrk".to_owned()));
+
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        assert!(!file.exists());
+        assert!(!dir.path().join("keyword.rrk.tmp").exists());
+        assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
+        eng.run_jobs_with(&Fake).unwrap();
+        assert!(postings::Reader::open(&file).is_ok());
+        assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
+        assert!(
+            !eng.keyword_search("personal", &bwords[0], 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert_consistent(&eng);
+    });
 }

@@ -61,13 +61,13 @@ Built in phase 0. Each set has ground-truth evidence spans, so recall and precis
 | Hook call latency p95 | measure (MemPalace budget: 500 ms) | not built | ≤ 50 ms |
 | Synchronous ingest of one hook payload | — | 0.65 / 0.25 / 2.1 ms (engine `ingest`, 10k / 100k / 1M) | ≤ 10 ms |
 | Wake-up context build | measure (MemPalace budget: 100 ms) | not built | ≤ 30 ms |
-| Search p95 at 10k / 100k / 1M chunks, no reranker | 49 / 51 ms / not run | unfiltered 34 / 64 / 339 ms; worst variant 34 / 86 / 517 ms (10k **missed**, 100k **missed**, 1M **missed**) | ≤ 20 / 50 / 100 ms |
+| Search p95 at 10k / 100k / 1M chunks, no reranker | 49 / 51 ms / not run | unfiltered 34 / 48 / 63 ms; worst variant 34 / 81 / 127 ms (10k **missed**, 100k **missed**, 1M **missed**; 10k from part B1, 100k and 1M after the postings file) | ≤ 20 / 50 / 100 ms |
 | Search p95 at 100k chunks, with reranker | not run | 893 ms (**missed**) | ≤ 150 ms |
 | Ingest throughput, CPU-only (chunks/s, L1 complete) | 45.2 | 28.1 (**missed**) | higher than MemPalace |
 | Cold start of the daemon | measure | not built | ≤ 300 ms excluding model load |
 | Index rebuild time per 100k chunks | 5,606 s (re-embeds) | 2.4 s (reuses stored vectors) | lower than MemPalace |
 
-**Measured (engine), #29.** Warm p95, 1,000 queries, median of 5 runs, i5-13450HX laptop, CPU only. MemPalace searches its whole palace; RecallRealm searches one namespace. Numbers are after the source-lookup fix (part B1; before: 35 / 378 / 4,711 unfiltered, 40 / 404 / 10,012 worst). Targets are unchanged. Remaining cost: `encode` at 10k, `vector` at 100k, `bm25` at 1M; `rerank` with the reranker. Commands, per-stage times and causes: [FINDINGS](../../bench/FINDINGS.md), "Scale".
+**Measured (engine), #29.** Warm p95, 1,000 queries, median of 5 runs, i5-13450HX laptop, CPU only. MemPalace searches its whole palace; RecallRealm searches one namespace. Numbers are after the source-lookup fix (part B1) and the keyword postings file (part B2, 100k and 1M; before: 35 / 378 / 4,711 unfiltered, 40 / 404 / 10,012 worst; after B1 only: 34 / 64 / 339 and 34 / 86 / 517). `bm25` p95 at 1M is 7.4 / 20.6 / 1.0 / 8.0 ms (unfiltered / ns-0 / ns-tiny / window). Targets are unchanged. Remaining cost: `encode` at 10k, `vector` at 100k and 1M; `rerank` with the reranker. Commands, per-stage times and causes: [FINDINGS](../../bench/FINDINGS.md), "Scale".
 
 ## 4. Efficiency
 

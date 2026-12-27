@@ -5,6 +5,7 @@
 //!   ingest    ingest and embed with the real model into a fresh store (chunks/s)
 //!   build     build the store through the vector cache <work>/embed.cache
 //!             (--synthetic-misses: never embed, a miss gets a noisy copy of a cached vector)
+//!   postings  one run_jobs on the store (builds the keyword postings file)
 //!   measure   searches in fresh processes (--runs, --queries, --variants a,b, --rerank),
 //!             then rebuild, delete and ingest on a copy of the store
 //! ```
@@ -721,6 +722,19 @@ fn main() -> Result<()> {
             let synth = args.flags.contains_key("synthetic-misses");
             let encoder = CachingEncoder::open(&cache, &inner, synth)?;
             build(&store, &corpus, config(), &encoder)?
+        }
+        "postings" => {
+            // One run_jobs on the store: builds keyword.rrk when there is none (#29 B2).
+            let mut eng = Engine::open(&store, config())?;
+            let start = Instant::now();
+            eng.run_jobs()?;
+            let build_s = start.elapsed().as_secs_f64();
+            let file = rr_core::postings::path(&store);
+            json!({
+                "run_jobs_s": build_s,
+                "file_bytes": std::fs::metadata(&file).map(|m| m.len()).ok(),
+                "peak_rss_mb": peak_rss_mb(),
+            })
         }
         "search" => search_run(
             &store,

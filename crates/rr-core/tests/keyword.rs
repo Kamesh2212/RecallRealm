@@ -17,6 +17,9 @@ fn keyword_only() -> Config {
     let mut c = Config::default();
     c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.embedder = None;
+    // Small limits, so these tests run through the postings file and its tail (#29).
+    c.keyword.postings_min = 5;
+    c.keyword.postings_tail_max = 8;
     c
 }
 
@@ -152,11 +155,13 @@ fn bm25_matches_the_formula_from_scratch() {
             k1: 0.9,
             b: 0.4,
             stop_words: false,
+            ..Keyword::default()
         },
         Keyword {
             k1: 2.0,
             b: 1.0,
             stop_words: true,
+            ..Keyword::default()
         },
     ] {
         for q in 0..60 {

@@ -31,7 +31,7 @@ use crate::store::ingest::JOB_UNINDEX;
 use crate::store::ingest::{self, Ingested};
 use crate::trace::{HitTrace, ListRank, Off, PassageTrace, QueryTrace, Stage, StageMs};
 use crate::vectors::{self, Encoder, Vectors};
-use crate::{jobs, keyword};
+use crate::{jobs, keyword, postings};
 
 /// A candidate list: (chunk rowid, score), best first.
 pub type Candidates = Vec<(i64, f64)>;
@@ -320,7 +320,7 @@ impl Engine {
             config,
             models,
             reranker,
-            keyword_docs: Mutex::new(keyword::DocTable::new()),
+            keyword_docs: Mutex::new(keyword::DocTable::with_dir(&dir)),
             chunk_meta: Mutex::new(ChunkMeta::new()),
             failed: Mutex::new([None; 2]),
             dir,
@@ -593,13 +593,49 @@ impl Engine {
                 }),
             );
         }
-        jobs::drain(
+        let stats = jobs::drain(
             self.store.conn(),
             "engine",
             &handlers,
             crate::store::now_ms(),
             &jobs::Policy::default(),
-        )
+        )?;
+        self.maintain_postings();
+        Ok(stats)
+    }
+
+    /// Builds the keyword postings file when the store is big enough and has no usable one
+    /// (missing, damaged, out of step, or too far behind the index). The file is derived data:
+    /// a failure is logged and searches keep using FTS5.
+    fn maintain_postings(&self) {
+        let p = &self.config.keyword;
+        let conn = self.store.conn();
+        let docs: i64 = conn
+            .query_row("SELECT coalesce(sum(docs), 0) FROM kw_stat", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        if p.postings_min == 0 || (docs as u64) < p.postings_min {
+            return;
+        }
+        let mut t = self
+            .keyword_docs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) = t.refresh(conn) {
+            tracing::warn!(error = %e, "keyword table refresh failed");
+            return;
+        }
+        t.prepare_postings(conn, p);
+        if t.postings_in_use() {
+            return;
+        }
+        // Windows cannot replace a file that is open.
+        t.release_postings();
+        match postings::rebuild(conn, &self.dir) {
+            Ok(m) => tracing::info!(terms = m.terms, chunks = m.docs, "keyword postings built"),
+            Err(e) => tracing::warn!(error = %e, "keyword postings build failed; using FTS5"),
+        }
     }
 
     /// Embeds the chunks above the active model's mark with `active` (all of them: only new
@@ -688,6 +724,15 @@ impl Engine {
     ) -> Result<Vec<(i64, f64)>> {
         Namespace::new(namespace)?;
         self.keyword_list(namespace, query, k, &|_| true)
+    }
+
+    /// Whether keyword searches are answered from the postings file (`keyword.rrk`) right now.
+    /// Only known after a search or `run_jobs` has looked at it.
+    pub fn keyword_postings_in_use(&self) -> bool {
+        self.keyword_docs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .postings_in_use()
     }
 
     fn keyword_list(
@@ -1503,6 +1548,14 @@ impl Engine {
             }
             let own: Vec<&Path> = own.iter().map(PathBuf::as_path).collect();
             delete::purge_vectors(conn, &self.dir, &own, &pending)?;
+            // The postings file holds the deleted text's terms. Drop it (like the HNSW index);
+            // the next `run_jobs` rebuilds it, and searches use FTS5 until then. A crash before
+            // this reruns it at open.
+            self.keyword_docs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release_postings();
+            postings::remove(conn, &self.dir)?;
             delete::clear_pending(conn, &pending)?;
         }
         delete::scrub(conn)
