@@ -74,6 +74,24 @@ fn assert_parity(eng: &Engine) -> bool {
             assert_eq!(bits(&got), bits(&want), "{ns} {q:?}");
         }
     }
+    // Filters that reject many chunks, a small k with ties at the k-th place, and k = 1.
+    let mut file_table = DocTable::with_dir(eng.dir());
+    for ns in NS {
+        for q in QUERIES {
+            for (k, m) in [(3usize, 2i64), (1, 1), (5, 3), (30, 5)] {
+                let accept = move |r: i64| r % m == 0;
+                let got =
+                    keyword::search_with(conn, &mut file_table, ns, q, k, &cfg, &accept).unwrap();
+                let want =
+                    keyword::search_with(conn, &mut DocTable::new(), ns, q, k, &cfg, &accept)
+                        .unwrap();
+                let bits = |v: &[(i64, f64)]| -> Vec<(i64, u64)> {
+                    v.iter().map(|&(r, s)| (r, s.to_bits())).collect()
+                };
+                assert_eq!(bits(&got), bits(&want), "{ns} {q:?} k={k} 1/{m}");
+            }
+        }
+    }
     eng.keyword_postings_in_use()
 }
 
@@ -109,7 +127,8 @@ proptest! {
         for op in ops {
             match op {
                 Op::Add(n, i, s) => {
-                    eng.ingest(NS[n as usize], &[doc(&format!("d{i}"), s)]).unwrap();
+                    // Few distinct texts, so several chunks tie on score.
+                    eng.ingest(NS[n as usize], &[doc(&format!("d{i}"), s % 7)]).unwrap();
                 }
                 Op::Delete(n, i) => {
                     eng.delete(NS[n as usize], &format!("d{i}")).unwrap();

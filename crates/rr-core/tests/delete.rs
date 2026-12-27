@@ -598,62 +598,61 @@ fn a_source_without_chunks_is_still_scrubbed() {
 }
 
 #[test]
-fn a_postings_purge_cut_short_by_a_crash_or_failure_leaves_no_trace_after_open() {
+fn a_delete_drops_the_postings_file_and_a_crash_before_that_is_finished_on_open() {
     use rr_core::postings;
     both(|copy| {
         let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
         let (a, awords) = convo("a", "a", 8);
-        let (b, _) = convo("b", "b", 8);
-        eng.ingest("personal", &[a, b]).unwrap();
+        let (b, bwords) = convo("b", "b", 8);
+        let (c, cwords) = convo("c", "c", 8);
+        eng.ingest("personal", &[a, b, c]).unwrap();
         eng.run_jobs_with(&Fake).unwrap();
+        let file = postings::path(dir.path());
+        assert!(file.exists());
         let wins = windows(&awords);
         assert!(leaks(dir.path(), &wins).contains(&"keyword.rrk".to_owned()));
+
+        // A normal delete drops the file; searches use FTS5 until the next run_jobs.
+        assert!(eng.delete("personal", "c").unwrap());
+        assert!(!file.exists());
+        assert_eq!(leaks(dir.path(), &windows(&cwords)), Vec::<String>::new());
+        assert!(
+            !eng.keyword_search("personal", &word("b", 0), 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!eng.keyword_postings_in_use());
+        eng.run_jobs_with(&Fake).unwrap();
+        assert!(file.exists());
+        assert!(
+            !eng.keyword_search("personal", &word("b", 0), 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(eng.keyword_postings_in_use());
         drop(eng);
 
-        // The transaction commits, then the process dies before anything is purged.
+        // The transaction commits, then the process dies before anything is removed. A build
+        // died too: its temp file holds terms as well.
         let store = Store::open(dir.path().join("memory.db")).unwrap();
         delete::delete_source(store.conn(), "personal", "a").unwrap();
         drop(store);
-        // A build died too: its temp file holds terms as well.
-        std::fs::copy(
-            postings::path(dir.path()),
-            dir.path().join("keyword.rrk.tmp"),
-        )
-        .unwrap();
+        std::fs::copy(&file, dir.path().join("keyword.rrk.tmp")).unwrap();
         assert!(leaks(dir.path(), &wins).contains(&"keyword.rrk".to_owned()));
 
         let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        assert!(!file.exists());
+        assert!(!dir.path().join("keyword.rrk.tmp").exists());
         assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
-        // The file survived the purge (rewritten), is usable, and still answers for the keeper.
         eng.run_jobs_with(&Fake).unwrap();
-        assert!(postings::Reader::open(&postings::path(dir.path())).is_ok());
+        assert!(postings::Reader::open(&file).is_ok());
+        assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
         assert!(
-            !eng.keyword_search("personal", &word("b", 0), 5)
+            !eng.keyword_search("personal", &bwords[0], 5)
                 .unwrap()
                 .is_empty()
         );
         assert_consistent(&eng);
-
-        // A purge that fails removes the file rather than leaving the text in it. A short tail
-        // limit makes the next run build a file that holds the new source.
-        drop(eng);
-        let mut cfg = config(copy, models.path());
-        cfg.keyword.postings_tail_max = 1;
-        let mut eng = Engine::open(dir.path(), cfg).unwrap();
-        let (c, cwords) = convo("c", "c", 8);
-        eng.ingest("personal", &[c]).unwrap();
-        eng.run_jobs_with(&Fake).unwrap();
-        let cwins = windows(&cwords);
-        assert!(leaks(dir.path(), &cwins).contains(&"keyword.rrk".to_owned()));
-        postings::fail_at(Some(postings::Stage::BeforeRename));
-        assert!(eng.delete("personal", "c").unwrap());
-        postings::fail_at(None);
-        assert_eq!(leaks(dir.path(), &cwins), Vec::<String>::new());
-        assert!(
-            !eng.keyword_search("personal", &word("b", 0), 5)
-                .unwrap()
-                .is_empty()
-        );
     });
 }

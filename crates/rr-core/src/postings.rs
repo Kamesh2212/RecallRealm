@@ -5,7 +5,7 @@
 //! instead of stepping a SQLite row per word occurrence.
 //!
 //! ```text
-//! header (96 B)   magic, version, seq, store check, counts, meta range, file length, hash
+//! header (96 B)   magic, version, seq, store check, counts, meta range, file length, removed, hash
 //! postings        per term, in byte order: directory, then one section per namespace
 //! term blocks     64 terms each: (term, record offset, directory length, record length)
 //! meta            namespace names, then the first term and range of every block
@@ -122,6 +122,9 @@ pub struct Meta {
     pub terms: u64,
     /// Chunks covered.
     pub docs: u64,
+    /// `kw_gen.removed` at the snapshot: while it is unchanged nothing indexed was removed, so
+    /// every chunk in the file is live and a term's per-namespace count is its document frequency.
+    pub removed: i64,
 }
 
 /// One chunk of one term, as the writer takes it: the file's namespace index, rowid, frequency.
@@ -275,6 +278,7 @@ impl Writer {
         h.extend_from_slice(&(m.len() as u64).to_le_bytes());
         h.extend_from_slice(&hash8(&m));
         h.extend_from_slice(&file_len.to_le_bytes());
+        h.extend_from_slice(&meta.removed.to_le_bytes());
         let hh = hash8(&h);
         h.extend_from_slice(&hh);
         h.resize(HEADER, 0);
@@ -319,7 +323,7 @@ impl Reader {
         if h[8..12] != VERSION.to_le_bytes() {
             return Err(bad("other version"));
         }
-        if h[80..88] != hash8(&h[..80]) {
+        if h[88..96] != hash8(&h[..88]) {
             return Err(bad("header checksum"));
         }
         let u = |a: usize| u64::from_le_bytes(h[a..a + 8].try_into().expect("8 bytes"));
@@ -328,6 +332,7 @@ impl Reader {
             check: u(24),
             terms: u(32),
             docs: u(40),
+            removed: i64::from_le_bytes(h[80..88].try_into().expect("8 bytes")),
         };
         let (meta_off, meta_len, file_len) = (u(48), u(56), u(72));
         if file_len != len
@@ -461,7 +466,10 @@ pub fn build(conn: &rusqlite::Connection, path: &Path, check: u64) -> crate::err
 }
 
 fn build_in_tx(conn: &rusqlite::Connection, path: &Path, check: u64) -> crate::error::Result<Meta> {
-    let seq: i64 = conn.query_row("SELECT seq FROM kw_gen WHERE id = 1", [], |r| r.get(0))?;
+    let (seq, removed): (i64, i64) =
+        conn.query_row("SELECT seq, removed FROM kw_gen WHERE id = 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
     let mut names: Vec<String> = Vec::new();
     let mut by_name = std::collections::HashMap::new();
     let mut ns_of: Vec<u32> = Vec::new();
@@ -522,6 +530,7 @@ fn build_in_tx(conn: &rusqlite::Connection, path: &Path, check: u64) -> crate::e
         check,
         terms: 0,
         docs,
+        removed,
     })?)
 }
 
@@ -668,137 +677,6 @@ fn install(
     store_mark(conn, meta.seq, meta.check as i64)
 }
 
-/// Rewrites the file without the chunks that are no longer in `kw_doc`, and without terms left
-/// empty, so deleted text leaves no trace (#15). Any failure removes the file (it is derived
-/// data and the FTS5 path answers); leftover temp files go too. A missing file is fine.
-/// The caller must have closed any open [`Reader`] on it.
-pub fn purge(conn: &rusqlite::Connection, dir: &Path) -> crate::error::Result<()> {
-    let tmp = dir.join(TEMP);
-    let _ = std::fs::remove_file(&tmp);
-    if !path(dir).exists() {
-        return Ok(());
-    }
-    match purge_inner(conn, dir, &tmp) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            tracing::warn!(error = %e, "keyword postings purge failed; removing the file");
-            let _ = std::fs::remove_file(&tmp);
-            remove(conn, dir)?;
-            Ok(())
-        }
-    }
-}
-
-fn purge_inner(conn: &rusqlite::Connection, dir: &Path, tmp: &Path) -> crate::error::Result<()> {
-    let r = Reader::open(&path(dir))?;
-    let mut live: Vec<bool> = Vec::new();
-    {
-        let mut st = conn.prepare("SELECT rowid FROM kw_doc")?;
-        let mut rows = st.query([])?;
-        while let Some(row) = rows.next()? {
-            let i = usize::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
-            if i >= live.len() {
-                live.resize(i + 1, false);
-            }
-            live[i] = true;
-        }
-    }
-    let mut w = Writer::create(tmp, r.names.clone())?;
-    let mut seen = vec![false; live.len()];
-    let mut docs = 0u64;
-    let mut keep: Vec<Posting> = Vec::new();
-    r.for_each_term(|term, per_ns| {
-        keep.clear();
-        for (ns, list) in per_ns.iter().enumerate() {
-            for &(rowid, tf) in list {
-                if usize::try_from(rowid).ok().and_then(|i| live.get(i)) == Some(&true) {
-                    keep.push((ns as u32, rowid, tf));
-                    let i = rowid as usize;
-                    docs += u64::from(!seen[i]);
-                    seen[i] = true;
-                }
-            }
-        }
-        w.push(term, &keep)
-    })?;
-    let meta = Meta { docs, ..r.meta() };
-    let meta = w.finish(meta)?;
-    drop(r);
-    install(conn, dir, tmp, meta)
-}
-
-impl Reader {
-    /// Calls `f` for every term in byte order with its postings per namespace index (empty
-    /// where the term has none there). Used to rewrite the file.
-    fn for_each_term(
-        &self,
-        mut f: impl FnMut(&[u8], &[Vec<(i64, u32)>]) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let mut per_ns: Vec<Vec<(i64, u32)>> = vec![Vec::new(); self.names.len()];
-        for (_, boff, blen) in &self.blocks {
-            let mut b = vec![0u8; *blen as usize];
-            read_exact_at(&self.file, &mut b, *boff)?;
-            let Some((body, sum)) = b.split_last_chunk::<4>() else {
-                return Err(bad("short block"));
-            };
-            if *sum != hash4(body) {
-                return Err(bad("block checksum"));
-            }
-            let mut c = Cur::new(body);
-            let mut entries = Vec::new();
-            for _ in 0..c.varint()? {
-                let n = c.varint()? as usize;
-                let term = c.bytes(n)?;
-                let (off, dlen, rlen) = (c.varint()?, c.varint()?, c.varint()?);
-                if dlen > rlen || off.saturating_add(rlen) > *boff || off < HEADER as u64 {
-                    return Err(bad("record range"));
-                }
-                entries.push((term, off, dlen, rlen));
-            }
-            // The block's records are contiguous and end where the block starts: one read.
-            let Some(&(_, base, _, _)) = entries.first() else {
-                continue;
-            };
-            let mut span = vec![0u8; (*boff - base) as usize];
-            read_exact_at(&self.file, &mut span, base)?;
-            for (term, off, dlen, rlen) in entries {
-                let at = (off - base) as usize;
-                let rec = span
-                    .get(at..at + rlen as usize)
-                    .ok_or_else(|| bad("record range"))?;
-                let (dir, data) = rec.split_at(dlen as usize);
-                let Some((dbody, dsum)) = dir.split_last_chunk::<4>() else {
-                    return Err(bad("short directory"));
-                };
-                if *dsum != hash4(dbody) {
-                    return Err(bad("directory checksum"));
-                }
-                per_ns.iter_mut().for_each(Vec::clear);
-                let mut d = Cur::new(dbody);
-                let mut at = 0usize;
-                for _ in 0..d.varint()? {
-                    let (ns, cnt, len) = (d.varint()? as usize, d.varint()?, d.varint()? as usize);
-                    let sum = d.bytes(4)?;
-                    let sec = data.get(at..at + len).ok_or_else(|| bad("section range"))?;
-                    at += len;
-                    if sum != hash4(sec) {
-                        return Err(bad("section checksum"));
-                    }
-                    let list = per_ns.get_mut(ns).ok_or_else(|| bad("namespace index"))?;
-                    let mut s = Cur::new(sec);
-                    let mut prev = 0i64;
-                    for _ in 0..cnt {
-                        prev += s.varint()? as i64;
-                        list.push((prev, s.varint()? as u32));
-                    }
-                }
-                f(term, &per_ns)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +694,7 @@ mod tests {
             check: 4,
             terms: 0,
             docs: 4,
+            removed: 0,
         })
         .unwrap();
         p

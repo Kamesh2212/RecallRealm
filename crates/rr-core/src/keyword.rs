@@ -450,12 +450,12 @@ pub fn search_with(
     let mut sql = conn.prepare_cached("SELECT doc FROM kw_instance WHERE term = ?1")?;
     let mut occ: Vec<i64> = Vec::new();
     let mut posts: Vec<(i64, u32)> = Vec::new();
-    let mut hits: Vec<(i64, f64, f64)> = Vec::new();
     let DocTable {
         rows: doc_rows,
         acc,
         touched,
         pg,
+        removed,
         ..
     } = table;
     acc.resize(doc_rows.len(), 0.0);
@@ -467,26 +467,32 @@ pub fn search_with(
         }
     }
     touched.clear();
+    // `norm` depends on a chunk's length alone (for this query): computed once per length.
+    let mut norms: Vec<f64> = Vec::new();
     let mut broken = false;
     for t in &terms {
         posts.clear();
+        // Postings [0, nfile) come from the file; with nothing removed since it was built they
+        // are all live chunks of `ns`, so no namespace check is needed for them.
+        let mut nfile = 0usize;
         let mut from_file = false;
         if let Pg::On(on) = &*pg
             && !is_stop(t)
         {
-            {
-                match on.reader.get(t, ns, &mut posts) {
-                    Ok(_) => {
-                        if let Some(extra) = on.tail.get(t) {
-                            posts.extend_from_slice(extra);
-                        }
-                        from_file = true;
+            match on.reader.get(t, ns, &mut posts) {
+                Ok(_) => {
+                    if on.reader.meta().removed == *removed {
+                        nfile = posts.len();
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "keyword postings unreadable; using FTS5");
-                        broken = true;
-                        posts.clear();
+                    if let Some(extra) = on.tail.get(t) {
+                        posts.extend_from_slice(extra);
                     }
+                    from_file = true;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "keyword postings unreadable; using FTS5");
+                    broken = true;
+                    posts.clear();
                 }
             }
         }
@@ -504,27 +510,34 @@ pub fn search_with(
                     .map(|run| (run[0], run.len() as u32)),
             );
         }
-        hits.clear();
-        let mut df = 0usize;
-        for &(rowid, tf) in &posts {
-            let d = get(doc_rows, rowid);
-            if d.ns == ns_id {
-                df += 1;
-                if accept(rowid) {
-                    let dl = if p.stop_words { d.len_content } else { d.len };
-                    hits.push((rowid, f64::from(tf), f64::from(dl)));
-                }
-            }
-        }
-        if hits.is_empty() {
+        let live = |i: usize, rowid: i64| i < nfile || get(doc_rows, rowid).ns == ns_id;
+        let df = nfile
+            + posts[nfile..]
+                .iter()
+                .filter(|&&(rowid, _)| get(doc_rows, rowid).ns == ns_id)
+                .count();
+        if df == 0 {
             continue;
         }
         let w = idf(docs as f64, df as f64);
-        for &(doc, f, dl) in &hits {
-            let norm = p.k1 * (1.0 - p.b + p.b * dl / avg);
-            let slot = &mut acc[doc as usize];
+        for (i, &(rowid, tf)) in posts.iter().enumerate() {
+            if !live(i, rowid) {
+                continue;
+            }
+            let d = get(doc_rows, rowid);
+            let dl = if p.stop_words { d.len_content } else { d.len };
+            let at = dl as usize;
+            if at >= norms.len() {
+                norms.resize(at + 1, f64::NAN);
+            }
+            if norms[at].is_nan() {
+                norms[at] = p.k1 * (1.0 - p.b + p.b * f64::from(dl) / avg);
+            }
+            let norm = norms[at];
+            let f = f64::from(tf);
+            let slot = &mut acc[rowid as usize];
             if *slot == 0.0 {
-                touched.push(doc);
+                touched.push(rowid);
             }
             *slot += w * f * (p.k1 + 1.0) / (f + norm);
         }
@@ -532,22 +545,53 @@ pub fn search_with(
     if broken {
         *pg = Pg::Off;
     }
-    let scores: Vec<(i64, f64)> = touched
-        .iter()
-        .map(|&d| (d, std::mem::take(&mut acc[d as usize])))
-        .collect();
-    Ok(top_k(scores, k))
+    // The best `k` accepted chunks, by a bounded heap ordered as `top_k` orders (higher score,
+    // then lower rowid). `accept` is only asked about a chunk that would enter the list.
+    let mut heap: std::collections::BinaryHeap<Worst> = std::collections::BinaryHeap::new();
+    for &d in touched.iter() {
+        let score = std::mem::take(&mut acc[d as usize]);
+        if k == 0 {
+            continue;
+        }
+        let c = Worst(d, score);
+        if heap.len() == k && heap.peek().is_some_and(|w| c >= *w) {
+            continue;
+        }
+        if !accept(d) {
+            continue;
+        }
+        if heap.len() == k {
+            heap.pop();
+        }
+        heap.push(c);
+    }
+    Ok(heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|w| (w.0, w.1))
+        .collect())
 }
 
-fn top_k(mut v: Vec<(i64, f64)>, k: usize) -> Vec<(i64, f64)> {
-    let by = |a: &(i64, f64), b: &(i64, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
-    if v.len() > k && k > 0 {
-        v.select_nth_unstable_by(k - 1, by);
-        v.truncate(k);
+/// A scored chunk ordered so the worst one is the greatest: lower score, then higher rowid.
+/// `into_sorted_vec` then lists the best first.
+#[derive(Clone, Copy, Debug)]
+struct Worst(i64, f64);
+
+impl PartialEq for Worst {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o).is_eq()
     }
-    v.sort_by(by);
-    v.truncate(k);
-    v
+}
+impl Eq for Worst {}
+impl PartialOrd for Worst {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Worst {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        o.1.total_cmp(&self.1).then(self.0.cmp(&o.0))
+    }
 }
 
 /// Chunks of code sources in `ns` whose raw text contains `needle` (case-insensitive, at

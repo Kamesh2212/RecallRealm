@@ -1548,13 +1548,14 @@ impl Engine {
             }
             let own: Vec<&Path> = own.iter().map(PathBuf::as_path).collect();
             delete::purge_vectors(conn, &self.dir, &own, &pending)?;
-            // The postings file holds the deleted text's terms: rewrite it (or drop it) before
-            // the deletion counts as finished. A crash before this reruns it at open.
+            // The postings file holds the deleted text's terms. Drop it (like the HNSW index);
+            // the next `run_jobs` rebuilds it, and searches use FTS5 until then. A crash before
+            // this reruns it at open.
             self.keyword_docs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .release_postings();
-            postings::purge(conn, &self.dir)?;
+            postings::remove(conn, &self.dir)?;
             delete::clear_pending(conn, &pending)?;
         }
         delete::scrub(conn)
