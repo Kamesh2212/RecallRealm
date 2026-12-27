@@ -152,11 +152,13 @@ fn bm25_matches_the_formula_from_scratch() {
             k1: 0.9,
             b: 0.4,
             stop_words: false,
+            ..Keyword::default()
         },
         Keyword {
             k1: 2.0,
             b: 1.0,
             stop_words: true,
+            ..Keyword::default()
         },
     ] {
         for q in 0..60 {

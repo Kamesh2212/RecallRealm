@@ -471,8 +471,10 @@ pub fn search_with(
     for t in &terms {
         posts.clear();
         let mut from_file = false;
-        if let Pg::On(on) = &*pg {
-            if !is_stop(t) {
+        if let Pg::On(on) = &*pg
+            && !is_stop(t)
+        {
+            {
                 match on.reader.get(t, ns, &mut posts) {
                     Ok(_) => {
                         if let Some(extra) = on.tail.get(t) {

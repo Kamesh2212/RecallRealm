@@ -30,7 +30,7 @@ fn text(seed: u64) -> String {
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
             let r = (x >> 33) as usize;
-            if r % 5 == 0 {
+            if r.is_multiple_of(5) {
                 stops[r / 5 % stops.len()].to_owned()
             } else {
                 format!("w{}", (r % 25) * (r / 7 % 25) / 25)
