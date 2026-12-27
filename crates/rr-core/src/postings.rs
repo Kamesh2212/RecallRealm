@@ -286,6 +286,7 @@ impl Writer {
             .map_err(io::IntoInnerError::into_error)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&h)?;
+        inject(Stage::BeforeSync)?;
         file.sync_all()?;
         Ok(meta)
     }
@@ -544,6 +545,256 @@ fn flush_term(w: &mut Writer, term: &str, list: &mut Vec<Posting>) -> io::Result
     }
     list.clear();
     Ok(())
+}
+
+// ------------------------------------------------------------------ files, marks, failures
+
+/// The postings file's name in the store folder.
+pub const FILE: &str = "keyword.rrk";
+const TEMP: &str = "keyword.rrk.tmp";
+const MARK_SEQ: &str = "keyword_postings";
+const MARK_ID: &str = "keyword_postings_id";
+
+/// Where [`fail_at`] makes a build or purge fail, for crash tests.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// After the temp file is written, before it is synced.
+    BeforeSync,
+    /// After the sync, before the rename.
+    BeforeRename,
+    /// After the rename, before the mark is stored.
+    BeforeMark,
+}
+
+thread_local! {
+    static FAIL: std::cell::Cell<Option<Stage>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes the next build or purge on this thread fail at `stage` (`None` to stop). The temp
+/// file and the files already renamed stay as they are, as after a crash.
+#[doc(hidden)]
+pub fn fail_at(stage: Option<Stage>) {
+    FAIL.with(|f| f.set(stage));
+}
+
+fn inject(stage: Stage) -> io::Result<()> {
+    if FAIL.with(std::cell::Cell::get) == Some(stage) {
+        return Err(io::Error::other(format!("injected failure at {stage:?}")));
+    }
+    Ok(())
+}
+
+/// The postings file of the store in `dir`.
+pub fn path(dir: &Path) -> std::path::PathBuf {
+    dir.join(FILE)
+}
+
+/// The (seq, id) recorded in `index_state` by the last build, if any.
+pub fn stored_mark(conn: &rusqlite::Connection) -> crate::error::Result<Option<(i64, i64)>> {
+    use rusqlite::OptionalExtension;
+    let get = |name: &str| -> rusqlite::Result<Option<i64>> {
+        conn.query_row(
+            "SELECT high_water FROM index_state WHERE name = ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()
+    };
+    Ok(get(MARK_SEQ)?.zip(get(MARK_ID)?))
+}
+
+fn store_mark(conn: &rusqlite::Connection, seq: i64, id: i64) -> crate::error::Result<()> {
+    for (name, v) in [(MARK_SEQ, seq), (MARK_ID, id)] {
+        conn.execute(
+            "INSERT INTO index_state(name, high_water, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET high_water = excluded.high_water,
+                                             updated_at = excluded.updated_at",
+            rusqlite::params![name, v, crate::store::now_ms()],
+        )?;
+    }
+    Ok(())
+}
+
+fn clear_mark(conn: &rusqlite::Connection) -> crate::error::Result<()> {
+    conn.execute(
+        "DELETE FROM index_state WHERE name IN (?1, ?2)",
+        [MARK_SEQ, MARK_ID],
+    )?;
+    Ok(())
+}
+
+/// Removes the postings file, its temp file and its mark. Never fails a caller that only needs
+/// the file gone: a failure to remove is returned for the caller to decide.
+pub fn remove(conn: &rusqlite::Connection, dir: &Path) -> crate::error::Result<()> {
+    clear_mark(conn)?;
+    for f in [FILE, TEMP] {
+        match std::fs::remove_file(dir.join(f)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Builds the file from the keyword index and puts it in place: temp file, sync, rename, mark.
+/// The caller must have closed any open [`Reader`] on it (Windows cannot replace an open file).
+/// A crash or failure before the rename leaves the old file (or none) and a temp file; between
+/// the rename and the mark leaves a file the mark disagrees with, which readers ignore.
+pub fn rebuild(conn: &rusqlite::Connection, dir: &Path) -> crate::error::Result<Meta> {
+    let tmp = dir.join(TEMP);
+    let _ = std::fs::remove_file(&tmp);
+    let id = nonce();
+    let meta = build(conn, &tmp, id as u64)?;
+    install(conn, dir, &tmp, meta)?;
+    Ok(meta)
+}
+
+fn nonce() -> i64 {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let h = blake3::hash(
+        &[
+            t.to_le_bytes().as_slice(),
+            &std::process::id().to_le_bytes(),
+        ]
+        .concat(),
+    );
+    i64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes")) >> 1
+}
+
+/// Renames the finished temp file over the live one, then records its mark.
+fn install(
+    conn: &rusqlite::Connection,
+    dir: &Path,
+    tmp: &Path,
+    meta: Meta,
+) -> crate::error::Result<()> {
+    inject(Stage::BeforeRename)?;
+    std::fs::rename(tmp, dir.join(FILE))?;
+    inject(Stage::BeforeMark)?;
+    store_mark(conn, meta.seq, meta.check as i64)
+}
+
+/// Rewrites the file without the chunks that are no longer in `kw_doc`, and without terms left
+/// empty, so deleted text leaves no trace (#15). Any failure removes the file (it is derived
+/// data and the FTS5 path answers); leftover temp files go too. A missing file is fine.
+/// The caller must have closed any open [`Reader`] on it.
+pub fn purge(conn: &rusqlite::Connection, dir: &Path) -> crate::error::Result<()> {
+    let tmp = dir.join(TEMP);
+    let _ = std::fs::remove_file(&tmp);
+    if !path(dir).exists() {
+        return Ok(());
+    }
+    match purge_inner(conn, dir, &tmp) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            tracing::warn!(error = %e, "keyword postings purge failed; removing the file");
+            let _ = std::fs::remove_file(&tmp);
+            remove(conn, dir)?;
+            Ok(())
+        }
+    }
+}
+
+fn purge_inner(conn: &rusqlite::Connection, dir: &Path, tmp: &Path) -> crate::error::Result<()> {
+    let r = Reader::open(&path(dir))?;
+    let mut live: Vec<bool> = Vec::new();
+    {
+        let mut st = conn.prepare("SELECT rowid FROM kw_doc")?;
+        let mut rows = st.query([])?;
+        while let Some(row) = rows.next()? {
+            let i = usize::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+            if i >= live.len() {
+                live.resize(i + 1, false);
+            }
+            live[i] = true;
+        }
+    }
+    let mut w = Writer::create(tmp, r.names.clone())?;
+    let mut docs = std::collections::HashSet::new();
+    let mut keep: Vec<Posting> = Vec::new();
+    r.for_each_term(|term, per_ns| {
+        keep.clear();
+        for (ns, list) in per_ns.iter().enumerate() {
+            for &(rowid, tf) in list {
+                if usize::try_from(rowid).ok().and_then(|i| live.get(i)) == Some(&true) {
+                    keep.push((ns as u32, rowid, tf));
+                    docs.insert(rowid);
+                }
+            }
+        }
+        w.push(term, &keep)
+    })?;
+    let meta = Meta {
+        docs: docs.len() as u64,
+        ..r.meta()
+    };
+    let meta = w.finish(meta)?;
+    drop(r);
+    install(conn, dir, tmp, meta)
+}
+
+impl Reader {
+    /// Calls `f` for every term in byte order with its postings per namespace index (empty
+    /// where the term has none there). Used to rewrite the file.
+    fn for_each_term(
+        &self,
+        mut f: impl FnMut(&[u8], &[Vec<(i64, u32)>]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut per_ns: Vec<Vec<(i64, u32)>> = vec![Vec::new(); self.names.len()];
+        for (_, boff, blen) in &self.blocks {
+            let mut b = vec![0u8; *blen as usize];
+            read_exact_at(&self.file, &mut b, *boff)?;
+            let Some((body, sum)) = b.split_last_chunk::<4>() else {
+                return Err(bad("short block"));
+            };
+            if *sum != hash4(body) {
+                return Err(bad("block checksum"));
+            }
+            let mut c = Cur::new(body);
+            for _ in 0..c.varint()? {
+                let n = c.varint()? as usize;
+                let term = c.bytes(n)?;
+                let (off, dlen, rlen) = (c.varint()?, c.varint()?, c.varint()?);
+                if dlen > rlen || off.saturating_add(rlen) > self.len {
+                    return Err(bad("record range"));
+                }
+                let mut rec = vec![0u8; rlen as usize];
+                read_exact_at(&self.file, &mut rec, off)?;
+                let (dir, data) = rec.split_at(dlen as usize);
+                let Some((dbody, dsum)) = dir.split_last_chunk::<4>() else {
+                    return Err(bad("short directory"));
+                };
+                if *dsum != hash4(dbody) {
+                    return Err(bad("directory checksum"));
+                }
+                per_ns.iter_mut().for_each(Vec::clear);
+                let mut d = Cur::new(dbody);
+                let mut at = 0usize;
+                for _ in 0..d.varint()? {
+                    let (ns, cnt, len) = (d.varint()? as usize, d.varint()?, d.varint()? as usize);
+                    let sum = d.bytes(4)?;
+                    let sec = data.get(at..at + len).ok_or_else(|| bad("section range"))?;
+                    at += len;
+                    if sum != hash4(sec) {
+                        return Err(bad("section checksum"));
+                    }
+                    let list = per_ns.get_mut(ns).ok_or_else(|| bad("namespace index"))?;
+                    let mut s = Cur::new(sec);
+                    let mut prev = 0i64;
+                    for _ in 0..cnt {
+                        prev += s.varint()? as i64;
+                        list.push((prev, s.varint()? as u32));
+                    }
+                }
+                f(term, &per_ns)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

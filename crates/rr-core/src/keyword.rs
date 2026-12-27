@@ -21,6 +21,7 @@ use crate::codec::Dictionary;
 use crate::config;
 use crate::error::Result;
 use crate::jobs::{Handler, Handlers, Job, Outcome};
+use crate::postings::{self, Reader};
 use crate::store::ingest::{JOB_INDEX, JOB_UNINDEX};
 use crate::store::text;
 
@@ -165,12 +166,156 @@ pub struct DocTable {
     /// Score accumulator by chunk rowid, all zero between searches, and the rowids it touched.
     acc: Vec<f64>,
     touched: Vec<i64>,
+    /// The store folder, for the postings file (#29); `None` keeps every search on FTS5.
+    dir: Option<std::path::PathBuf>,
+    pg: Pg,
+}
+
+/// The state of the postings file for searches (#29, [`postings`]).
+#[derive(Debug, Default)]
+enum Pg {
+    /// Not looked at yet (or released after a rebuild or purge).
+    #[default]
+    Unchecked,
+    /// Missing, damaged, out of step or with too long a tail: searches use FTS5.
+    Off,
+    On(Box<PgOn>),
+}
+
+/// A usable postings file and the chunks indexed after it.
+#[derive(Debug)]
+struct PgOn {
+    reader: Reader,
+    /// Every `kw_doc.seq` up to here is in the file or in `tail`.
+    hi: i64,
+    /// Postings of the chunks added after the file, by term.
+    tail: HashMap<String, Vec<(i64, u32)>>,
+    /// Chunks in `tail`.
+    tail_n: usize,
+}
+
+impl PgOn {
+    /// Reads the text of the chunks indexed since the last call into `tail`. `false` when
+    /// there are more than `max` of them (the file is then too far behind to use).
+    fn load_tail(&mut self, conn: &Connection, kw_seq: i64, max: usize) -> Result<bool> {
+        if kw_seq <= self.hi {
+            return Ok(true);
+        }
+        let budget = (max + 1).saturating_sub(self.tail_n);
+        let new: Vec<(i64, i64)> = {
+            let mut st = conn.prepare_cached(
+                "SELECT rowid, seq FROM kw_doc WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+            )?;
+            st.query_map(params![self.hi, budget as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        if self.tail_n + new.len() > max {
+            return Ok(false);
+        }
+        let mut chunk =
+            conn.prepare_cached("SELECT source_id, start, \"end\" FROM chunk WHERE rowid = ?1")?;
+        for &(rowid, seq) in &new {
+            self.hi = self.hi.max(seq);
+            let Some((source, start, end)) = chunk
+                .query_row([rowid], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let text = text::read_range(
+                conn,
+                source,
+                start as usize,
+                end as usize,
+                &Dictionary::None,
+            )?;
+            let mut tf: HashMap<String, u32> = HashMap::new();
+            for t in tokens(&text) {
+                if !is_stop(&t) {
+                    *tf.entry(t).or_default() += 1;
+                }
+            }
+            for (t, n) in tf {
+                self.tail.entry(t).or_default().push((rowid, n));
+            }
+            self.tail_n += 1;
+        }
+        self.hi = self.hi.max(kw_seq);
+        Ok(true)
+    }
 }
 
 impl DocTable {
-    /// An empty table; the first refresh loads it.
+    /// An empty table; the first refresh loads it. Searches never use a postings file.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty table that uses the store's postings file in `dir` when there is a good one.
+    pub fn with_dir(dir: &std::path::Path) -> Self {
+        Self {
+            dir: Some(dir.to_path_buf()),
+            ..Self::default()
+        }
+    }
+
+    /// Closes the postings file (before it is replaced or purged); the next search looks again.
+    pub fn release_postings(&mut self) {
+        self.pg = Pg::Unchecked;
+    }
+
+    /// Whether searches are answered from the postings file right now (after a refresh).
+    pub fn postings_in_use(&self) -> bool {
+        matches!(self.pg, Pg::On(_))
+    }
+
+    /// Looks at the postings file if not yet done, and loads the tail. Never fails: any
+    /// problem turns the file off and searches use FTS5. Call after [`DocTable::refresh`].
+    pub fn prepare_postings(&mut self, conn: &Connection, p: &config::Keyword) {
+        let Some(dir) = self.dir.clone() else {
+            return;
+        };
+        if p.postings_min == 0 {
+            self.pg = Pg::Off;
+            return;
+        }
+        if matches!(self.pg, Pg::Unchecked) {
+            self.pg = match open_postings(conn, &dir, self.seq) {
+                Ok(on) => Pg::On(Box::new(on)),
+                Err(e) => {
+                    tracing::debug!(error = %e, "keyword postings not used");
+                    Pg::Off
+                }
+            };
+        }
+        if let Pg::On(on) = &mut self.pg {
+            let max = if p.postings_tail_max > 0 {
+                p.postings_tail_max
+            } else {
+                let docs: i64 = conn
+                    .query_row("SELECT coalesce(sum(docs), 0) FROM kw_stat", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or(0);
+                (docs / 50).clamp(2_000, 10_000) as usize
+            };
+            match on.load_tail(conn, self.seq, max) {
+                Ok(true) => {}
+                Ok(false) => self.pg = Pg::Off,
+                Err(e) => {
+                    tracing::warn!(error = %e, "keyword postings tail failed; using FTS5");
+                    self.pg = Pg::Off;
+                }
+            }
+        }
     }
 
     /// Brings the table up to date with the store.
@@ -210,6 +355,31 @@ impl DocTable {
         self.loaded = true;
         Ok(())
     }
+}
+
+/// Opens the postings file in `dir` if it is whole and belongs to this store's current state:
+/// the mark in `index_state` matches its header, and it is not newer than the index.
+fn open_postings(conn: &Connection, dir: &std::path::Path, kw_seq: i64) -> Result<PgOn> {
+    let reader = Reader::open(&postings::path(dir))?;
+    let m = reader.meta();
+    let bad = |why: &str| {
+        crate::error::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            why.to_owned(),
+        ))
+    };
+    if postings::stored_mark(conn)? != Some((m.seq, m.check as i64)) {
+        return Err(bad("mark does not match the file"));
+    }
+    if m.seq > kw_seq {
+        return Err(bad("file is newer than the index"));
+    }
+    Ok(PgOn {
+        reader,
+        hi: m.seq,
+        tail: HashMap::new(),
+        tail_n: 0,
+    })
 }
 
 /// The entry of chunk `rowid` (the default, namespace 0, when not indexed).
@@ -271,17 +441,21 @@ pub fn search_with(
     terms.sort();
     terms.dedup();
     table.refresh(conn)?;
+    table.prepare_postings(conn, p);
     let Some(&ns_id) = table.names.get(ns) else {
         return Ok(Vec::new());
     };
-    // One row per occurrence, from the postings alone; grouped into (doc, tf) here.
-    let mut postings = conn.prepare_cached("SELECT doc FROM kw_instance WHERE term = ?1")?;
+    // From the postings file (and the tail) when there is one, else one FTS5 row per
+    // occurrence, grouped into (doc, tf) here. Same postings either way.
+    let mut sql = conn.prepare_cached("SELECT doc FROM kw_instance WHERE term = ?1")?;
     let mut occ: Vec<i64> = Vec::new();
+    let mut posts: Vec<(i64, u32)> = Vec::new();
     let mut hits: Vec<(i64, f64, f64)> = Vec::new();
     let DocTable {
         rows: doc_rows,
         acc,
         touched,
+        pg,
         ..
     } = table;
     acc.resize(doc_rows.len(), 0.0);
@@ -293,24 +467,50 @@ pub fn search_with(
         }
     }
     touched.clear();
+    let mut broken = false;
     for t in &terms {
-        occ.clear();
-        let mut rows = postings.query([t])?;
-        while let Some(r) = rows.next()? {
-            occ.push(r.get(0)?);
+        posts.clear();
+        let mut from_file = false;
+        if let Pg::On(on) = &*pg {
+            if !is_stop(t) {
+                match on.reader.get(t, ns, &mut posts) {
+                    Ok(_) => {
+                        if let Some(extra) = on.tail.get(t) {
+                            posts.extend_from_slice(extra);
+                        }
+                        from_file = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "keyword postings unreadable; using FTS5");
+                        broken = true;
+                        posts.clear();
+                    }
+                }
+            }
         }
-        if !occ.is_sorted() {
-            occ.sort_unstable();
+        if !from_file {
+            occ.clear();
+            let mut rows = sql.query([t])?;
+            while let Some(r) = rows.next()? {
+                occ.push(r.get(0)?);
+            }
+            if !occ.is_sorted() {
+                occ.sort_unstable();
+            }
+            posts.extend(
+                occ.chunk_by(|a, b| a == b)
+                    .map(|run| (run[0], run.len() as u32)),
+            );
         }
         hits.clear();
         let mut df = 0usize;
-        for run in occ.chunk_by(|a, b| a == b) {
-            let d = get(doc_rows, run[0]);
+        for &(rowid, tf) in &posts {
+            let d = get(doc_rows, rowid);
             if d.ns == ns_id {
                 df += 1;
-                if accept(run[0]) {
+                if accept(rowid) {
                     let dl = if p.stop_words { d.len_content } else { d.len };
-                    hits.push((run[0], run.len() as f64, f64::from(dl)));
+                    hits.push((rowid, f64::from(tf), f64::from(dl)));
                 }
             }
         }
@@ -326,6 +526,9 @@ pub fn search_with(
             }
             *slot += w * f * (p.k1 + 1.0) / (f + norm);
         }
+    }
+    if broken {
+        *pg = Pg::Off;
     }
     let scores: Vec<(i64, f64)> = touched
         .iter()

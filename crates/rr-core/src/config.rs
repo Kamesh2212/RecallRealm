@@ -76,6 +76,12 @@ pub struct Keyword {
     pub b: f64,
     /// Leave common English function words out of queries and document lengths.
     pub stop_words: bool,
+    /// Keep the postings in their own file (`keyword.rrk`) once the store has this many indexed
+    /// chunks; 0 never builds it. Searches use FTS5 until then (#29).
+    pub postings_min: u64,
+    /// Most chunks indexed since the postings file was built that searches may hold in memory
+    /// before it is rebuilt. 0 = 2% of the indexed chunks, between 2,000 and 10,000.
+    pub postings_tail_max: usize,
 }
 
 impl Default for Keyword {
@@ -84,6 +90,8 @@ impl Default for Keyword {
             k1: 1.2,
             b: 0.75,
             stop_words: true,
+            postings_min: 20_000,
+            postings_tail_max: 0,
         }
     }
 }
