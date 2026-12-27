@@ -472,6 +472,44 @@ fn parity_with_fastembed() {
     }
 }
 
+/// Batching never changes a vector: each text embedded among 40 mixed ones equals the text
+/// embedded alone, in the order given. A CLS model and a mean-pooling one. Needs `RR_MODELS_SRC`.
+#[test]
+#[ignore = "needs the harness model cache; set RR_MODELS_SRC; run with --release"]
+fn batched_vectors_equal_one_at_a_time() {
+    let mut texts: Vec<String> = vec![
+        String::new(),
+        "x".into(),
+        "Where do I live?".into(),
+        "記憶は大切です。東京に住んでいます。".into(),
+        "Party 🎉🎂 tonight, bring snacks 🍕".into(),
+        "word ".repeat(2000), // past the token limit
+        "記".repeat(900),     // past it too, with few bytes per token
+        "the cat sat".into(),
+        "the dog ran".into(), // equal lengths
+    ];
+    for i in texts.len()..40 {
+        texts.push(format!(
+            "Note {i}: {}",
+            "we met in the park and talked. ".repeat(i % 11 * i % 37)
+        ));
+    }
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    for name in ["bge-small", "minilm"] {
+        let Some((dir, spec)) = installed(name) else {
+            return;
+        };
+        let e = embedder(dir.path(), spec, None);
+        let batched = e.passages(&refs).unwrap();
+        assert_eq!(batched.len(), texts.len());
+        for (i, (got, text)) in batched.iter().zip(&refs).enumerate() {
+            let alone = e.passages(&[text]).unwrap().pop().unwrap();
+            let c = cosine(got, &alone);
+            assert!(c >= 0.999_999, "{name}: text {i}: cosine {c}");
+        }
+    }
+}
+
 /// Process memory with the model unloaded, loaded, and unloaded again (issue #17's report), and
 /// the idle timeout unloading on its own. Needs `RR_MODELS_SRC`.
 #[test]
