@@ -44,6 +44,7 @@ fn config(sqlite_copy: bool, models: &Path) -> Config {
     c.chunking.max_chars = 120;
     c.vectors.sqlite_copy = sqlite_copy;
     c.redaction.keep_originals = true;
+    c.keyword.postings_min = 1; // every store gets a keyword.rrk, so the scans cover it (#29)
     c
 }
 
@@ -258,6 +259,10 @@ fn deleting_a_source_leaves_no_trace_in_any_file() {
         let wins = windows(&needles);
         // The scan can see text at all: the keyword index holds it in the clear.
         assert!(!leaks(dir.path(), &wins).is_empty(), "scan finds nothing");
+        assert!(
+            leaks(dir.path(), &wins).contains(&"keyword.rrk".to_owned()),
+            "the postings file holds the terms before the delete"
+        );
         let before = keyword_rowids(&eng, &vwords[0]);
         assert!(!before.is_empty());
 
@@ -590,4 +595,65 @@ fn a_source_without_chunks_is_still_scrubbed() {
     assert!(eng.delete("personal", "blank").unwrap());
     assert_eq!(count(eng.store().conn(), "SELECT count(*) FROM source"), 0);
     assert_eq!(leaks(dir.path(), &windows(&[marker])), Vec::<String>::new());
+}
+
+#[test]
+fn a_postings_purge_cut_short_by_a_crash_or_failure_leaves_no_trace_after_open() {
+    use rr_core::postings;
+    both(|copy| {
+        let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        let (a, awords) = convo("a", "a", 8);
+        let (b, _) = convo("b", "b", 8);
+        eng.ingest("personal", &[a, b]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        let wins = windows(&awords);
+        assert!(leaks(dir.path(), &wins).contains(&"keyword.rrk".to_owned()));
+        drop(eng);
+
+        // The transaction commits, then the process dies before anything is purged.
+        let store = Store::open(dir.path().join("memory.db")).unwrap();
+        delete::delete_source(store.conn(), "personal", "a").unwrap();
+        drop(store);
+        // A build died too: its temp file holds terms as well.
+        std::fs::copy(
+            postings::path(dir.path()),
+            dir.path().join("keyword.rrk.tmp"),
+        )
+        .unwrap();
+        assert!(leaks(dir.path(), &wins).contains(&"keyword.rrk".to_owned()));
+
+        let mut eng = Engine::open(dir.path(), config(copy, models.path())).unwrap();
+        assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
+        // The file survived the purge (rewritten), is usable, and still answers for the keeper.
+        eng.run_jobs_with(&Fake).unwrap();
+        assert!(postings::Reader::open(&postings::path(dir.path())).is_ok());
+        assert!(
+            !eng.keyword_search("personal", &word("b", 0), 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert_consistent(&eng);
+
+        // A purge that fails removes the file rather than leaving the text in it. A short tail
+        // limit makes the next run build a file that holds the new source.
+        drop(eng);
+        let mut cfg = config(copy, models.path());
+        cfg.keyword.postings_tail_max = 1;
+        let mut eng = Engine::open(dir.path(), cfg).unwrap();
+        let (c, cwords) = convo("c", "c", 8);
+        eng.ingest("personal", &[c]).unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+        let cwins = windows(&cwords);
+        assert!(leaks(dir.path(), &cwins).contains(&"keyword.rrk".to_owned()));
+        postings::fail_at(Some(postings::Stage::BeforeRename));
+        assert!(eng.delete("personal", "c").unwrap());
+        postings::fail_at(None);
+        assert_eq!(leaks(dir.path(), &cwins), Vec::<String>::new());
+        assert!(
+            !eng.keyword_search("personal", &word("b", 0), 5)
+                .unwrap()
+                .is_empty()
+        );
+    });
 }

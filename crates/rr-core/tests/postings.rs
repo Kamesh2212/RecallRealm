@@ -222,10 +222,7 @@ fn bad_postings_file_falls_back() {
     let eng = Engine::open(dir.path(), config(true)).unwrap();
     eng.store()
         .conn()
-        .execute(
-            "UPDATE index_state SET high_water = high_water + 1 WHERE name = 'keyword_postings_id'",
-            [],
-        )
+        .execute("UPDATE keyword_postings SET token = token + 1", [])
         .unwrap();
     drop(eng);
     let mut eng = Engine::open(dir.path(), config(true)).unwrap();

@@ -552,8 +552,6 @@ fn flush_term(w: &mut Writer, term: &str, list: &mut Vec<Posting>) -> io::Result
 /// The postings file's name in the store folder.
 pub const FILE: &str = "keyword.rrk";
 const TEMP: &str = "keyword.rrk.tmp";
-const MARK_SEQ: &str = "keyword_postings";
-const MARK_ID: &str = "keyword_postings_id";
 
 /// Where [`fail_at`] makes a build or purge fail, for crash tests.
 #[doc(hidden)]
@@ -590,37 +588,29 @@ pub fn path(dir: &Path) -> std::path::PathBuf {
     dir.join(FILE)
 }
 
-/// The (seq, id) recorded in `index_state` by the last build, if any.
+/// The (seq, token) recorded by the last build, if any.
 pub fn stored_mark(conn: &rusqlite::Connection) -> crate::error::Result<Option<(i64, i64)>> {
     use rusqlite::OptionalExtension;
-    let get = |name: &str| -> rusqlite::Result<Option<i64>> {
-        conn.query_row(
-            "SELECT high_water FROM index_state WHERE name = ?1",
-            [name],
-            |r| r.get(0),
+    Ok(conn
+        .query_row(
+            "SELECT seq, token FROM keyword_postings WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()
-    };
-    Ok(get(MARK_SEQ)?.zip(get(MARK_ID)?))
+        .optional()?)
 }
 
 fn store_mark(conn: &rusqlite::Connection, seq: i64, id: i64) -> crate::error::Result<()> {
-    for (name, v) in [(MARK_SEQ, seq), (MARK_ID, id)] {
-        conn.execute(
-            "INSERT INTO index_state(name, high_water, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(name) DO UPDATE SET high_water = excluded.high_water,
-                                             updated_at = excluded.updated_at",
-            rusqlite::params![name, v, crate::store::now_ms()],
-        )?;
-    }
+    conn.execute(
+        "INSERT INTO keyword_postings(id, seq, token) VALUES (1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET seq = excluded.seq, token = excluded.token",
+        rusqlite::params![seq, id],
+    )?;
     Ok(())
 }
 
 fn clear_mark(conn: &rusqlite::Connection) -> crate::error::Result<()> {
-    conn.execute(
-        "DELETE FROM index_state WHERE name IN (?1, ?2)",
-        [MARK_SEQ, MARK_ID],
-    )?;
+    conn.execute("DELETE FROM keyword_postings", [])?;
     Ok(())
 }
 
