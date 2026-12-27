@@ -704,7 +704,8 @@ fn purge_inner(conn: &rusqlite::Connection, dir: &Path, tmp: &Path) -> crate::er
         }
     }
     let mut w = Writer::create(tmp, r.names.clone())?;
-    let mut docs = std::collections::HashSet::new();
+    let mut seen = vec![false; live.len()];
+    let mut docs = 0u64;
     let mut keep: Vec<Posting> = Vec::new();
     r.for_each_term(|term, per_ns| {
         keep.clear();
@@ -712,16 +713,15 @@ fn purge_inner(conn: &rusqlite::Connection, dir: &Path, tmp: &Path) -> crate::er
             for &(rowid, tf) in list {
                 if usize::try_from(rowid).ok().and_then(|i| live.get(i)) == Some(&true) {
                     keep.push((ns as u32, rowid, tf));
-                    docs.insert(rowid);
+                    let i = rowid as usize;
+                    docs += u64::from(!seen[i]);
+                    seen[i] = true;
                 }
             }
         }
         w.push(term, &keep)
     })?;
-    let meta = Meta {
-        docs: docs.len() as u64,
-        ..r.meta()
-    };
+    let meta = Meta { docs, ..r.meta() };
     let meta = w.finish(meta)?;
     drop(r);
     install(conn, dir, tmp, meta)
@@ -745,15 +745,27 @@ impl Reader {
                 return Err(bad("block checksum"));
             }
             let mut c = Cur::new(body);
+            let mut entries = Vec::new();
             for _ in 0..c.varint()? {
                 let n = c.varint()? as usize;
                 let term = c.bytes(n)?;
                 let (off, dlen, rlen) = (c.varint()?, c.varint()?, c.varint()?);
-                if dlen > rlen || off.saturating_add(rlen) > self.len {
+                if dlen > rlen || off.saturating_add(rlen) > *boff || off < HEADER as u64 {
                     return Err(bad("record range"));
                 }
-                let mut rec = vec![0u8; rlen as usize];
-                read_exact_at(&self.file, &mut rec, off)?;
+                entries.push((term, off, dlen, rlen));
+            }
+            // The block's records are contiguous and end where the block starts: one read.
+            let Some(&(_, base, _, _)) = entries.first() else {
+                continue;
+            };
+            let mut span = vec![0u8; (*boff - base) as usize];
+            read_exact_at(&self.file, &mut span, base)?;
+            for (term, off, dlen, rlen) in entries {
+                let at = (off - base) as usize;
+                let rec = span
+                    .get(at..at + rlen as usize)
+                    .ok_or_else(|| bad("record range"))?;
                 let (dir, data) = rec.split_at(dlen as usize);
                 let Some((dbody, dsum)) = dir.split_last_chunk::<4>() else {
                     return Err(bad("short directory"));

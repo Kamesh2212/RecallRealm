@@ -17,6 +17,9 @@ fn keyword_only() -> Config {
     let mut c = Config::default();
     c.models.reranker = None; // default `cargo test` loads no real model (#25)
     c.models.embedder = None;
+    // Small limits, so these tests run through the postings file and its tail (#29).
+    c.keyword.postings_min = 5;
+    c.keyword.postings_tail_max = 8;
     c
 }
 
