@@ -38,10 +38,12 @@ use crate::error::{Error, Result};
 use crate::models::Embedder;
 use crate::store::{now_ms, text};
 
-/// Smallest search list for a filtered HNSW search: with a filter that follows the vectors'
-/// clusters (a namespace, say) the graph walk needs this much to keep recall@100 at 0.99 (1M
-/// vectors, filter keeping 20-80%).
-const FILTER_EXPANSION: usize = 8192;
+/// Search list of a filtered HNSW search over a filter that keeps everything; a filter that keeps
+/// less gets proportionally more (`FILTER_EXPANSION * live / accepted`), as the graph walk passes
+/// more rejected chunks per accepted one. With a filter that follows the vectors' clusters (a
+/// namespace, say) this keeps recall@100 at 0.993 or more at 30-80% (1M vectors), and recall@400
+/// for the engine's 400 candidates, where the list is at least 3,200 anyway.
+const FILTER_EXPANSION: usize = 1280;
 
 /// Chunks embedded per batch (one inference batch set, one file write, one transaction).
 pub const BATCH: usize = 64;
@@ -547,10 +549,11 @@ impl Vectors {
         let accept = |r: i64| self.file.contains(r) && f.is_none_or(|f| f(r));
         let n = self.cfg.hnsw_oversample.max(1) * k;
         // A filter thins the graph walk, so it needs a long search list to keep recall.
-        let expansion = if filter.is_some() {
-            n.max(FILTER_EXPANSION).min(live)
-        } else {
-            n
+        let expansion = match filter {
+            Some((_, accepted)) => n
+                .max(FILTER_EXPANSION.saturating_mul(live) / accepted.max(1))
+                .min(live),
+            None => n,
         };
         let mut ids = self.hnsw.candidates(query, n, expansion, accept)?;
         let mark = self.hnsw.high_water();

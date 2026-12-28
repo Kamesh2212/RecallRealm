@@ -35,10 +35,12 @@ pub struct VectorStorage {
     /// Fewest live vectors for which the HNSW index is built and used (below it, exact search
     /// is fast enough and there is no index file).
     pub hnsw_min: usize,
-    /// A filter that accepts at most this many chunks is answered by exact search.
+    /// A filter that accepts at most this many chunks is answered by exact search: the scan is
+    /// parallel and takes about as long as the HNSW search up to here, with no recall loss.
     pub exact_max: usize,
     /// A filter keeping less than this share of the live vectors is answered by exact search,
-    /// however many it accepts.
+    /// however many it accepts: the HNSW walk then passes so many rejected chunks that it needs
+    /// a longer list than it is worth (1M vectors).
     pub exact_share: f64,
     /// Most threads an exact scan uses (0: up to 8, as many as the machine has). Small stores
     /// use one.
@@ -63,7 +65,7 @@ impl Default for VectorStorage {
             sqlite_copy: false,
             hnsw_min: 20_000,
             exact_max: 250_000,
-            exact_share: 0.2,
+            exact_share: 0.4,
             search_threads: 0,
             hnsw_oversample: 8,
             hnsw_save_every: 10_000,

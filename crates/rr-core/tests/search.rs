@@ -251,7 +251,9 @@ fn parallel_scan_equals_the_reference_bit_for_bit() {
         let vs: Vec<Vec<f32>> = (0..n)
             .map(|_| pool[(rng.next() % pool.len() as u64) as usize].clone())
             .collect();
-        let removed: Vec<i64> = (1..=n as i64).filter(|_| rng.next() % 7 == 0).collect();
+        let removed: Vec<i64> = (1..=n as i64)
+            .filter(|_| rng.next().is_multiple_of(7))
+            .collect();
         let dir = tempfile::tempdir().unwrap();
         let mut f = file(dir.path(), &vs, &removed);
         // Re-used slots, so slot order is not rowid order.
