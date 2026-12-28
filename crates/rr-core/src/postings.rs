@@ -116,7 +116,7 @@ fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
 pub struct Meta {
     /// Every chunk with `kw_doc.seq <= seq` is in the file (and nothing newer).
     pub seq: i64,
-    /// Identifies the store the file belongs to (checked against `index_state`).
+    /// Identifies the store the file belongs to (checked against table `keyword_postings`).
     pub check: u64,
     /// Terms in the file.
     pub terms: u64,
@@ -562,7 +562,7 @@ fn flush_term(w: &mut Writer, term: &str, list: &mut Vec<Posting>) -> io::Result
 pub const FILE: &str = "keyword.rrk";
 const TEMP: &str = "keyword.rrk.tmp";
 
-/// Where [`fail_at`] makes a build or purge fail, for crash tests.
+/// Where [`fail_at`] makes a build fail, for crash tests.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -578,7 +578,7 @@ thread_local! {
     static FAIL: std::cell::Cell<Option<Stage>> = const { std::cell::Cell::new(None) };
 }
 
-/// Makes the next build or purge on this thread fail at `stage` (`None` to stop). The temp
+/// Makes the next build on this thread fail at `stage` (`None` to stop). The temp
 /// file and the files already renamed stay as they are, as after a crash.
 #[doc(hidden)]
 pub fn fail_at(stage: Option<Stage>) {
@@ -741,7 +741,7 @@ mod tests {
                         .any(|ns| r.get(&t, ns, &mut Vec::new()).is_err())
                 }),
             };
-            // Header padding (bytes 88..96) is not covered by any checksum.
+            // Bytes 88..96 are the header hash: not covered by another checksum.
             assert!(
                 caught || (88..96).contains(&at),
                 "flip at {at} went unnoticed"

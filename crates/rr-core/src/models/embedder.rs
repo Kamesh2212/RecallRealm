@@ -9,6 +9,7 @@
 use std::time::Instant;
 
 use ort::value::Tensor;
+use tokenizers::{PaddingDirection, PaddingParams, Tokenizer};
 
 use super::fetch::model_err;
 use super::lazy::{LazyModel, Loaded};
@@ -17,8 +18,9 @@ use crate::error::Result;
 
 pub use super::lazy::EmbedderOptions;
 
-/// Texts per inference call (as the harness).
-const BATCH: usize = 32;
+/// Texts per inference call. Small, so a batch of similar token counts carries little padding;
+/// 4 measured fastest on CPU against 6 and 8 (bench/FINDINGS.md, "Scale").
+const BATCH: usize = 4;
 
 /// What a text is, for models that embed queries and passages differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,14 +104,15 @@ impl Embedder {
             Input::Passage => spec.passage_prefix,
         };
         let texts: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
-        // Similar lengths batch together, so less padding is computed; results go back in order.
-        let mut order: Vec<usize> = (0..texts.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(texts[i].len()));
         let mut out = vec![Vec::new(); texts.len()];
         self.model.with(|model| {
+            let (encodings, padding) = tokenise(spec, &mut model.tokenizer, texts)?;
+            // Similar token counts batch together, so less padding is computed; results go
+            // back in order.
+            let order = longest_first(&encodings);
             for batch in order.chunks(BATCH) {
-                let inputs: Vec<&str> = batch.iter().map(|&i| texts[i].as_str()).collect();
-                for (&i, v) in batch.iter().zip(run(spec, model, &inputs)?) {
+                let rows: Vec<&[u32]> = batch.iter().map(|&i| encodings[i].as_slice()).collect();
+                for (&i, v) in batch.iter().zip(run(spec, model, &pad(&rows, &padding))?) {
                     out[i] = v;
                 }
             }
@@ -119,23 +122,84 @@ impl Embedder {
     }
 }
 
-/// One inference call: pooled, normalised vectors for `texts`.
-fn run(spec: &ModelSpec, model: &mut Loaded, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-    let ort_err = |e: ort::Error| model_err(spec, format!("onnx runtime: {e}"));
-    let enc = model
-        .tokenizer
-        .encode_batch(texts.to_vec(), true)
-        .map_err(|e| model_err(spec, format!("tokenizer: {e}")))?;
-    let (b, s) = (enc.len(), enc[0].len());
-    let mut ids = Vec::with_capacity(b * s);
-    let mut mask = Vec::with_capacity(b * s);
-    for e in &enc {
-        ids.extend(e.get_ids().iter().map(|&x| i64::from(x)));
-        mask.extend(e.get_attention_mask().iter().map(|&x| i64::from(x)));
+/// Token ids of every text, truncated but not padded, and the padding the tokenizer would
+/// apply to them.
+fn tokenise(
+    spec: &ModelSpec,
+    tokenizer: &mut Tokenizer,
+    texts: Vec<String>,
+) -> Result<(Vec<Vec<u32>>, PaddingParams)> {
+    let padding = tokenizer
+        .get_padding()
+        .cloned()
+        .ok_or_else(|| model_err(spec, "tokenizer: no padding configured"))?;
+    // Off only for this call: each inference batch is padded on its own.
+    tokenizer.with_padding(None);
+    let encodings = tokenizer.encode_batch(texts, true);
+    tokenizer.with_padding(Some(padding.clone()));
+    let ids = encodings
+        .map_err(|e| model_err(spec, format!("tokenizer: {e}")))?
+        .iter()
+        .map(|e| e.get_ids().to_vec())
+        .collect();
+    Ok((ids, padding))
+}
+
+/// Indices by token count, longest first; equal counts keep their order.
+fn longest_first(encodings: &[Vec<u32>]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..encodings.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(encodings[i].len()));
+    order
+}
+
+/// One batch as the model takes it: `rows * width` ids and attention mask.
+struct Padded {
+    rows: usize,
+    width: usize,
+    ids: Vec<i64>,
+    mask: Vec<i64>,
+}
+
+/// Pads `rows` to the longest of them, as the tokenizer's `BatchLongest` padding does.
+fn pad(rows: &[&[u32]], padding: &PaddingParams) -> Padded {
+    let mut width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if let Some(multiple) = padding.pad_to_multiple_of.filter(|&m| m > 0) {
+        width = width.next_multiple_of(multiple);
     }
+    let mut ids = Vec::with_capacity(rows.len() * width);
+    let mut mask = Vec::with_capacity(rows.len() * width);
+    for row in rows {
+        let fill = width - row.len();
+        let (before, after) = match padding.direction {
+            PaddingDirection::Left => (fill, 0),
+            PaddingDirection::Right => (0, fill),
+        };
+        let pad_id = i64::from(padding.pad_id);
+        ids.extend(std::iter::repeat_n(pad_id, before));
+        ids.extend(row.iter().map(|&x| i64::from(x)));
+        ids.extend(std::iter::repeat_n(pad_id, after));
+        mask.extend(std::iter::repeat_n(0, before));
+        mask.extend(std::iter::repeat_n(1, row.len()));
+        mask.extend(std::iter::repeat_n(0, after));
+    }
+    Padded {
+        rows: rows.len(),
+        width,
+        ids,
+        mask,
+    }
+}
+
+/// One inference call: pooled, normalised vectors for the rows of `batch`.
+fn run(spec: &ModelSpec, model: &mut Loaded, batch: &Padded) -> Result<Vec<Vec<f32>>> {
+    let ort_err = |e: ort::Error| model_err(spec, format!("onnx runtime: {e}"));
+    let (b, s) = (batch.rows, batch.width);
+    let mask = &batch.mask;
     let mut inputs: Vec<(&str, ort::session::SessionInputValue<'_>)> = vec![(
         "input_ids",
-        Tensor::from_array(([b, s], ids)).map_err(ort_err)?.into(),
+        Tensor::from_array(([b, s], batch.ids.clone()))
+            .map_err(ort_err)?
+            .into(),
     )];
     if model.mask {
         inputs.push((
@@ -213,4 +277,47 @@ fn normalise(v: &[f64]) -> Vec<f32> {
     let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
     let norm = if norm > 0.0 { norm } else { 1.0 };
     v.iter().map(|x| (x / norm) as f32).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(direction: PaddingDirection, multiple: Option<usize>) -> PaddingParams {
+        PaddingParams {
+            direction,
+            pad_id: 9,
+            pad_to_multiple_of: multiple,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pads_to_the_longest_row_with_the_pad_id_and_a_zero_mask() {
+        let p = pad(
+            &[&[1, 2, 3], &[4], &[]],
+            &params(PaddingDirection::Right, None),
+        );
+        assert_eq!((p.rows, p.width), (3, 3));
+        assert_eq!(p.ids, [1, 2, 3, 4, 9, 9, 9, 9, 9]);
+        assert_eq!(p.mask, [1, 1, 1, 1, 0, 0, 0, 0, 0]);
+
+        let p = pad(&[&[1, 2], &[4]], &params(PaddingDirection::Left, None));
+        assert_eq!(p.ids, [1, 2, 9, 4]);
+        assert_eq!(p.mask, [1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn one_row_is_padded_only_to_the_multiple() {
+        let p = pad(&[&[1, 2, 3]], &params(PaddingDirection::Right, None));
+        assert_eq!((p.ids, p.mask), (vec![1, 2, 3], vec![1, 1, 1]));
+        let p = pad(&[&[1, 2, 3]], &params(PaddingDirection::Right, Some(4)));
+        assert_eq!((p.width, p.ids), (4, vec![1, 2, 3, 9]));
+    }
+
+    #[test]
+    fn order_is_longest_first_and_keeps_ties_in_place() {
+        let rows = vec![vec![1], vec![1, 2, 3], vec![], vec![1, 2, 3], vec![1, 2]];
+        assert_eq!(longest_first(&rows), [1, 3, 4, 0, 2]);
+    }
 }
