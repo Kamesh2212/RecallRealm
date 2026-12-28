@@ -31,7 +31,7 @@ use serde_json::{Map, Value, json};
 /// Results asked of every search.
 const K: usize = 10;
 /// The filters of the no-reranker measurements.
-pub const VARIANTS: [&str; 4] = ["unfiltered", "ns-tiny", "ns-0", "window"];
+pub const VARIANTS: [&str; 5] = ["unfiltered", "ns-tiny", "ns-0", "ns-1", "window"];
 /// The `window` variant: events from 2023-06-01 to 2024-01-01 (unix ms).
 const WINDOW: (i64, i64) = (1_685_577_600_000, 1_704_067_200_000);
 /// Sources deleted, and small documents ingested, by the write measurements.
@@ -401,7 +401,7 @@ pub fn search_run(
         ];
         for (own, text) in &queries {
             let ns = match variant {
-                "ns-tiny" | "ns-0" => variant,
+                "ns-tiny" | "ns-0" | "ns-1" => variant,
                 _ => own,
             };
             let start = Instant::now();
