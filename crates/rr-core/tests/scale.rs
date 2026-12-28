@@ -45,7 +45,7 @@ fn config(models: &Path) -> Config {
 fn corpus(dir: &Path) {
     let mut sources = String::new();
     for i in 0..12 {
-        let ns = if i % 3 == 0 { "ns-tiny" } else { "ns-0" };
+        let ns = ["ns-tiny", "ns-0", "ns-1"][i % 3];
         let source = json!({
             "id": format!("src-{i}"), "namespace": ns, "kind": "conversation",
             "time": "2023-07-02",

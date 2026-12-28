@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
-use rr_core::vectors::{FREE, Hit, Int8Index, VectorFile, VectorIndex};
+use rr_core::vectors::{FREE, Hit, Int8Index, VectorFile, VectorIndex, dot, scan_threads};
 
 /// xorshift64*, so the tests need no RNG crate and are the same on every run.
 struct Rng(u64);
@@ -212,6 +212,102 @@ fn ties_order_by_rowid_and_edge_cases() {
         .map(|h| h.rowid)
         .collect();
     assert_eq!(top_b, [5, 9]);
+}
+
+/// The top `k` as `main` computed it: one thread, `dot` of each f16 row widened to f32, ties by
+/// rowid. Scores as bits.
+fn reference(f: &VectorFile, q: &[f32], k: usize, filter: &dyn Fn(i64) -> bool) -> Vec<(i64, u32)> {
+    let dim = f.dim();
+    let (data, owner) = f.slots();
+    let mut all: Vec<(i64, f32)> = owner
+        .iter()
+        .enumerate()
+        .filter(|&(_, &r)| r != FREE && filter(r))
+        .map(|(s, &r)| {
+            let row: Vec<f32> = data[s * dim..(s + 1) * dim]
+                .iter()
+                .map(|x| x.to_f32())
+                .collect();
+            (r, dot(q, &row))
+        })
+        .collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    all.truncate(k);
+    all.into_iter().map(|(r, s)| (r, s.to_bits())).collect()
+}
+
+fn bits(hits: &[Hit]) -> Vec<(i64, u32)> {
+    hits.iter().map(|h| (h.rowid, h.score.to_bits())).collect()
+}
+
+#[test]
+fn parallel_scan_equals_the_reference_bit_for_bit() {
+    const DIM: usize = 24;
+    for seed in 1..=20 {
+        let mut rng = Rng(seed);
+        let n = 1 + (rng.next() % 1500) as usize;
+        // A small pool of vectors, so many rows tie.
+        let pool: Vec<Vec<f32>> = (0..1 + rng.next() % 300).map(|_| rng.vector(DIM)).collect();
+        let vs: Vec<Vec<f32>> = (0..n)
+            .map(|_| pool[(rng.next() % pool.len() as u64) as usize].clone())
+            .collect();
+        let removed: Vec<i64> = (1..=n as i64).filter(|_| rng.next() % 7 == 0).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = file(dir.path(), &vs, &removed);
+        // Re-used slots, so slot order is not rowid order.
+        let late: Vec<(i64, u64, &[f32])> = (0..removed.len() / 2)
+            .map(|i| ((n + i + 1) as i64, 7, pool[i % pool.len()].as_slice()))
+            .collect();
+        f.add(&late, None).unwrap();
+
+        let q = rng.vector(DIM);
+        let modulus = 1 + (rng.next() % 9) as i64;
+        let under = rng.next() as i64 & i64::MAX;
+        let keep = move |r: i64| r.wrapping_mul(2_654_435_761) % modulus <= under % modulus;
+        let filters: [Option<&(dyn Fn(i64) -> bool + Sync)>; 3] =
+            [None, Some(&keep), Some(&|_| false)];
+        for filter in filters {
+            for k in [0, 1, 100, n + 10, usize::MAX] {
+                let want = reference(&f, &q, k, &|r| filter.is_none_or(|f| f(r)));
+                for parts in [1, 2, 3, 8] {
+                    let got = f.search_parts(&q, k, filter, parts).unwrap();
+                    assert_eq!(bits(&got), want, "seed {seed} k {k} parts {parts}");
+                }
+                assert_eq!(bits(&f.search(&q, k, filter).unwrap()), want);
+            }
+        }
+    }
+}
+
+#[test]
+fn scan_threads_grow_with_the_store() {
+    assert_eq!(scan_threads(0, 8), 1);
+    assert_eq!(scan_threads(7_999, 8), 1);
+    assert_eq!(scan_threads(8_000, 8), 2);
+    assert_eq!(scan_threads(20_000, 8), 5);
+    assert_eq!(scan_threads(1_000_000, 8), 8);
+    assert_eq!(scan_threads(1_000_000, 3), 3);
+    let auto = scan_threads(1_000_000, 0);
+    assert!((1..=8).contains(&auto), "{auto}");
+}
+
+#[test]
+fn a_panic_in_a_scan_thread_reaches_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let vs = corpus(&mut Rng(3), 100, 16, 0);
+    let f = file(dir.path(), &vs, &[]);
+    let q = vs[0].clone();
+    for bad in [1, 99] {
+        let filter = move |r: i64| {
+            assert!(r != bad, "boom");
+            true
+        };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f.search_parts(&q, 5, Some(&filter), 4)
+        }));
+        assert!(caught.is_err());
+    }
+    assert_eq!(f.search_parts(&q, 5, None, 4).unwrap().len(), 5);
 }
 
 #[test]

@@ -29,7 +29,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 pub use file::{FREE, VectorFile, purge_file};
 pub use hnsw::{Hnsw, rescore};
-pub use index::{Filter, Hit, Int8Index, VectorIndex, dot};
+pub use index::{Filter, Hit, Int8Index, VectorIndex, dot, scan_threads};
 pub use state::{EmbedderState, aside_model, embedder_state, gc, set_embedder_state};
 
 use crate::codec::Dictionary;
@@ -537,10 +537,12 @@ impl Vectors {
     ) -> Result<(Vec<Hit>, Route)> {
         let live = self.file.len();
         let f = filter.map(|(f, _)| f);
-        let selective =
-            filter.is_some_and(|(_, n)| (n as f64) < self.cfg.exact_share * live as f64);
-        if k == 0 || self.hnsw.is_empty() || live < self.cfg.hnsw_min || selective {
-            return Ok((VectorIndex::search(&self.file, query, k, f)?, Route::Exact));
+        let exact = filter.is_some_and(|(_, n)| {
+            n <= self.cfg.exact_max || (n as f64) < self.cfg.exact_share * live as f64
+        });
+        if k == 0 || self.hnsw.is_empty() || live < self.cfg.hnsw_min || exact {
+            let threads = scan_threads(live, self.cfg.search_threads);
+            return Ok((self.file.search_parts(query, k, f, threads)?, Route::Exact));
         }
         let accept = |r: i64| self.file.contains(r) && f.is_none_or(|f| f(r));
         let n = self.cfg.hnsw_oversample.max(1) * k;

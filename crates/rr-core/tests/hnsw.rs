@@ -428,6 +428,8 @@ fn seeded(dir: &Path, vecs: &[Vec<f32>]) -> Store {
 fn routed_config(hnsw_min: usize) -> rr_core::config::VectorStorage {
     rr_core::config::VectorStorage {
         hnsw_min,
+        // So that `exact_share` alone decides which filters are answered exactly.
+        exact_max: 0,
         ..Default::default()
     }
 }
@@ -485,6 +487,51 @@ fn filtered_recall_60_percent_uses_hnsw() {
     }
     let avg = total / queries.len() as f64;
     assert!(avg >= 0.99, "filtered recall@100 = {avg}");
+}
+
+#[test]
+fn a_filter_is_routed_by_its_count_its_share_and_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let vecs = clustered(3000, 30, DIM, 17);
+    let store = seeded(dir.path(), &vecs[..2500]);
+    let q = &queries_for(1, 30, DIM, 17)[0];
+    let keep = |r: i64| r % 2 == 0;
+    let cfg = |exact_max, exact_share| rr_core::config::VectorStorage {
+        hnsw_min: 500,
+        exact_max,
+        exact_share,
+        ..Default::default()
+    };
+    let route = |v: &Vectors, n: usize| v.search_routed(q, 10, Some((&keep, n))).unwrap().1;
+    let open = |c| Vectors::open(store.conn(), dir.path(), 1, DIM, &c).unwrap();
+
+    // No index yet: exact whatever the filter.
+    assert_eq!(route(&open(cfg(0, 0.0)), 1250), Route::Exact);
+    let mut v = open(cfg(1000, 0.0));
+    v.index_catch_up(store.conn()).unwrap();
+    v.save_index(store.conn()).unwrap();
+    // `exact_max`: at most that many accepted chunks.
+    assert_eq!(route(&v, 1000), Route::Exact);
+    assert_eq!(route(&v, 1001), Route::Hnsw);
+    // `exact_share`: less than that share of the 2,500 live vectors.
+    let v = open(cfg(0, 0.2));
+    assert_eq!(route(&v, 499), Route::Exact);
+    assert_eq!(route(&v, 500), Route::Hnsw);
+    drop(v);
+
+    // An index behind the file: the rows it has not absorbed are still found.
+    let mut file = VectorFile::open(Vectors::path(dir.path(), 1), 1, DIM).unwrap();
+    let late: Vec<(i64, u64, &[f32])> = (2500..3000)
+        .map(|i| (i as i64 + 1, 0, vecs[i].as_slice()))
+        .collect();
+    file.add(&late, Some(3000)).unwrap();
+    drop(file);
+    let v = open(cfg(0, 0.0));
+    let (hits, r) = v
+        .search_routed(&vecs[2999], 10, Some((&keep, 1500)))
+        .unwrap();
+    assert_eq!(r, Route::Hnsw);
+    assert_eq!(hits[0].rowid, 3000);
 }
 
 #[test]
@@ -1010,6 +1057,7 @@ fn recall_at_1m_synthetic() {
     }
     let hnsw_only = rr_core::config::VectorStorage {
         exact_share: 0.0,
+        exact_max: 0,
         ..cfg.clone()
     };
     let v2 = Vectors::open(store.conn(), &dir, 1, DIM, &hnsw_only).unwrap();
@@ -1103,6 +1151,7 @@ fn recall_on_corpus_100k() {
     measure(&v, &queries, "100k real");
     let hnsw_only = rr_core::config::VectorStorage {
         exact_share: 0.0,
+        exact_max: 0,
         ..eng.config().vectors.clone()
     };
     let v2 = Vectors::open(eng.store().conn(), dir, model, DIM, &hnsw_only).unwrap();
