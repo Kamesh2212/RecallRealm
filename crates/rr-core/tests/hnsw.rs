@@ -4,7 +4,7 @@ use std::path::Path;
 
 use rr_core::store::Store;
 use rr_core::vectors::{
-    Encoder, Filter, Hit, Hnsw, Route, VectorFile, VectorIndex, Vectors, rescore,
+    Encoder, Filter, Hit, Hnsw, Route, VectorFile, VectorIndex, Vectors, dot, rescore,
 };
 use rr_core::{Config, Document, Engine};
 
@@ -428,6 +428,8 @@ fn seeded(dir: &Path, vecs: &[Vec<f32>]) -> Store {
 fn routed_config(hnsw_min: usize) -> rr_core::config::VectorStorage {
     rr_core::config::VectorStorage {
         hnsw_min,
+        // So that `exact_share` alone decides which filters are answered exactly.
+        exact_max: 0,
         ..Default::default()
     }
 }
@@ -485,6 +487,51 @@ fn filtered_recall_60_percent_uses_hnsw() {
     }
     let avg = total / queries.len() as f64;
     assert!(avg >= 0.99, "filtered recall@100 = {avg}");
+}
+
+#[test]
+fn a_filter_is_routed_by_its_count_its_share_and_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let vecs = clustered(3000, 30, DIM, 17);
+    let store = seeded(dir.path(), &vecs[..2500]);
+    let q = &queries_for(1, 30, DIM, 17)[0];
+    let keep = |r: i64| r % 2 == 0;
+    let cfg = |exact_max, exact_share| rr_core::config::VectorStorage {
+        hnsw_min: 500,
+        exact_max,
+        exact_share,
+        ..Default::default()
+    };
+    let route = |v: &Vectors, n: usize| v.search_routed(q, 10, Some((&keep, n))).unwrap().1;
+    let open = |c| Vectors::open(store.conn(), dir.path(), 1, DIM, &c).unwrap();
+
+    // No index yet: exact whatever the filter.
+    assert_eq!(route(&open(cfg(0, 0.0)), 1250), Route::Exact);
+    let mut v = open(cfg(1000, 0.0));
+    v.index_catch_up(store.conn()).unwrap();
+    v.save_index(store.conn()).unwrap();
+    // `exact_max`: at most that many accepted chunks.
+    assert_eq!(route(&v, 1000), Route::Exact);
+    assert_eq!(route(&v, 1001), Route::Hnsw);
+    // `exact_share`: less than that share of the 2,500 live vectors.
+    let v = open(cfg(0, 0.2));
+    assert_eq!(route(&v, 499), Route::Exact);
+    assert_eq!(route(&v, 500), Route::Hnsw);
+    drop(v);
+
+    // An index behind the file: the rows it has not absorbed are still found.
+    let mut file = VectorFile::open(Vectors::path(dir.path(), 1), 1, DIM).unwrap();
+    let late: Vec<(i64, u64, &[f32])> = (2500..3000)
+        .map(|i| (i as i64 + 1, 0, vecs[i].as_slice()))
+        .collect();
+    file.add(&late, Some(3000)).unwrap();
+    drop(file);
+    let v = open(cfg(0, 0.0));
+    let (hits, r) = v
+        .search_routed(&vecs[2999], 10, Some((&keep, 1500)))
+        .unwrap();
+    assert_eq!(r, Route::Hnsw);
+    assert_eq!(hits[0].rowid, 3000);
 }
 
 #[test]
@@ -872,38 +919,102 @@ fn measure(v: &Vectors, queries: &[Vec<f32>], label: &str) {
 }
 
 /// Latency and recall of the HNSW predicate path against the exact route at several filter
-/// shares. `v` must have `exact_share` 0 so that every filtered search takes the HNSW path.
+/// shares, for a filter that is random per chunk and one that follows the vectors' clusters (as a
+/// namespace does). `v` must have `exact_share` and `exact_max` 0 so that every filtered search
+/// takes the HNSW path.
 fn crossover(v: &Vectors, queries: &[Vec<f32>], label: &str) {
     let live = v.file().len();
-    let shares: Vec<i64> = std::env::var("RR_SHARES").map_or(vec![1, 5, 10, 20, 30, 50, 80], |x| {
+    let shares: Vec<usize> = std::env::var("RR_SHARES").map_or(vec![40, 50, 80, 100], |x| {
         x.split(',').map(|p| p.parse().unwrap()).collect()
     });
-    for pct in shares {
-        let keep = move |r: i64| (r % 100) < pct;
-        let matching = live * pct as usize / 100;
-        let queries = &queries[..queries.len().min(100)];
+    let clusters = nearest_of_100(v.file());
+    let queries = &queries[..queries.len().min(100)];
+    let kinds = [100, 400]
+        .into_iter()
+        .flat_map(|k| ["random", "cluster"].map(|kind| (k, kind)));
+    for (k, kind, pct) in kinds.flat_map(|(k, kind)| shares.iter().map(move |&p| (k, kind, p))) {
+        let keep = |r: i64| match kind {
+            "random" => {
+                (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32 < (pct << 32) as u64 / 100
+            }
+            _ => clusters
+                .get(r as usize)
+                .is_some_and(|&c| usize::from(c) < pct),
+        };
+        let matching = (1..=v.file().high_water())
+            .filter(|&r| v.file().contains(r) && keep(r))
+            .count();
         let (mut h_lat, mut e_lat, mut rec) = (Vec::new(), Vec::new(), 0.0);
+        let mut worst = 1.0f64;
+        let mut rec100 = 0.0;
         for q in queries {
             let t = std::time::Instant::now();
-            let (hits, route) = v.search_routed(q, 100, Some((&keep, matching))).unwrap();
+            let (hits, route) = v.search_routed(q, k, Some((&keep, matching))).unwrap();
             h_lat.push(t.elapsed().as_secs_f64() * 1e3);
             assert_eq!(route, Route::Hnsw);
             let t = std::time::Instant::now();
-            let exact = v.file().search(q, 100, Some(&keep)).unwrap();
+            let exact = v.file().search(q, k, Some(&keep)).unwrap();
             e_lat.push(t.elapsed().as_secs_f64() * 1e3);
-            rec += recall(&exact, &hits);
+            let r = recall(&exact, &hits);
+            rec100 += recall(&exact[..exact.len().min(100)], &hits[..hits.len().min(100)]);
+            rec += r;
+            worst = worst.min(r);
         }
         h_lat.sort_by(f64::total_cmp);
         e_lat.sort_by(f64::total_cmp);
         eprintln!(
-            "{label} share {pct:>2}%: hnsw recall {:.4} p50 {:.1} p95 {:.1} ms | exact p50 {:.1} p95 {:.1} ms",
+            "{label} k {k} {kind:>7} {:>4.1}%: hnsw recall {:.4} (worst {worst:.2}, first 100: {:.4}) p50 {:.1} p95 {:.1} ms | exact p50 {:.1} p95 {:.1} ms",
+            100.0 * matching as f64 / live as f64,
             rec / queries.len() as f64,
+            rec100 / queries.len() as f64,
             percentile(&h_lat, 0.5),
             percentile(&h_lat, 0.95),
             percentile(&e_lat, 0.5),
             percentile(&e_lat, 0.95),
         );
     }
+}
+
+/// For each rowid, which of 100 evenly spaced stored vectors it is closest to.
+fn nearest_of_100(file: &VectorFile) -> Vec<u8> {
+    let wide = |v: &[half::f16]| v.iter().map(|x| x.to_f32()).collect::<Vec<f32>>();
+    let mut rows: Vec<(i64, &[half::f16])> = file.iter().map(|(r, _, v)| (r, v)).collect();
+    rows.sort_unstable_by_key(|r| r.0);
+    let centres: Vec<Vec<f32>> = rows
+        .iter()
+        .step_by((rows.len() / 100).max(1))
+        .take(100)
+        .map(|(_, v)| wide(v))
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut out = vec![u8::MAX; file.high_water() as usize + 1];
+    std::thread::scope(|s| {
+        let hs: Vec<_> = rows
+            .chunks(rows.len().div_ceil(threads).max(1))
+            .map(|part| {
+                let centres = &centres;
+                s.spawn(move || {
+                    part.iter()
+                        .map(|&(r, v)| {
+                            let v = wide(v);
+                            let best = (0..centres.len())
+                                .max_by(|&a, &b| {
+                                    dot(&centres[a], &v).total_cmp(&dot(&centres[b], &v))
+                                })
+                                .unwrap();
+                            (r, best as u8)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in hs {
+            for (r, c) in h.join().unwrap() {
+                out[r as usize] = c;
+            }
+        }
+    });
+    out
 }
 
 fn report_index(v: &mut Vectors, conn: &rusqlite::Connection, dir: &Path, label: &str) {
@@ -1010,6 +1121,7 @@ fn recall_at_1m_synthetic() {
     }
     let hnsw_only = rr_core::config::VectorStorage {
         exact_share: 0.0,
+        exact_max: 0,
         ..cfg.clone()
     };
     let v2 = Vectors::open(store.conn(), &dir, 1, DIM, &hnsw_only).unwrap();
@@ -1103,6 +1215,7 @@ fn recall_on_corpus_100k() {
     measure(&v, &queries, "100k real");
     let hnsw_only = rr_core::config::VectorStorage {
         exact_share: 0.0,
+        exact_max: 0,
         ..eng.config().vectors.clone()
     };
     let v2 = Vectors::open(eng.store().conn(), dir, model, DIM, &hnsw_only).unwrap();

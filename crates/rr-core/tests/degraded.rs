@@ -98,6 +98,7 @@ fn config(models: &Path) -> Config {
     c.models.dir = Some(models.to_string_lossy().into_owned());
     c.models.download = false;
     c.vectors.hnsw_min = 10;
+    c.vectors.exact_max = 0;
     c
 }
 

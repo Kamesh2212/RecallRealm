@@ -7,8 +7,9 @@
 //! so a search is deterministic. The filter is applied during the scan, never after it, so a
 //! selective filter cannot leave fewer than `k` results while matches exist.
 
-use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use half::slice::HalfFloatSliceExt;
 
@@ -24,8 +25,9 @@ pub struct Hit {
     pub score: f32,
 }
 
-/// A predicate over chunk rowids: only chunks it accepts can be returned.
-pub type Filter<'a> = &'a dyn Fn(i64) -> bool;
+/// A predicate over chunk rowids: only chunks it accepts can be returned. `Sync`, because an
+/// exact scan calls it from several threads.
+pub type Filter<'a> = &'a (dyn Fn(i64) -> bool + Sync);
 
 /// A store of vectors keyed by chunk rowid that can be searched.
 pub trait VectorIndex {
@@ -65,55 +67,57 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// A candidate ordered best-first: higher score, then lower rowid.
-#[derive(Clone, Copy, PartialEq)]
-struct Cand(Hit);
-
-impl Eq for Cand {}
-impl Ord for Cand {
-    fn cmp(&self, o: &Self) -> Ordering {
-        self.0
-            .score
-            .total_cmp(&o.0.score)
-            .then_with(|| o.0.rowid.cmp(&self.0.rowid))
-    }
-}
-impl PartialOrd for Cand {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
+/// Best first: higher score, then lower rowid. Rowids are unique, so the order is total.
+fn best_first(a: &Hit, b: &Hit) -> Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.rowid.cmp(&b.rowid))
 }
 
-/// The best `k` of what is pushed.
+/// The best `k` of what is pushed: hits gather in a buffer that is cut back to `k` when it
+/// reaches `4 * k`, which costs less per push than a heap.
 struct TopK {
     k: usize,
-    heap: BinaryHeap<Reverse<Cand>>,
+    buf: Vec<Hit>,
+    /// The `k`-th best at the last cut: nothing behind it can make the top `k`.
+    worst: Option<Hit>,
 }
 
 impl TopK {
+    /// `k > 0`.
     fn new(k: usize) -> Self {
         Self {
             k,
-            heap: BinaryHeap::with_capacity(k + 1),
+            buf: Vec::new(),
+            worst: None,
         }
     }
 
+    #[inline]
     fn push(&mut self, rowid: i64, score: f32) {
-        let c = Cand(Hit { rowid, score });
-        if self.heap.len() < self.k {
-            self.heap.push(Reverse(c));
-        } else if let Some(Reverse(worst)) = self.heap.peek()
-            && c > *worst
-        {
-            self.heap.pop();
-            self.heap.push(Reverse(c));
+        let hit = Hit { rowid, score };
+        if self.worst.is_some_and(|w| best_first(&hit, &w).is_gt()) {
+            return;
+        }
+        self.buf.push(hit);
+        if self.buf.len() >= self.k.saturating_mul(4) {
+            self.cut();
         }
     }
 
-    fn into_hits(self) -> Vec<Hit> {
-        let mut v: Vec<Cand> = self.heap.into_iter().map(|Reverse(c)| c).collect();
-        v.sort_by(|a, b| b.cmp(a));
-        v.into_iter().map(|c| c.0).collect()
+    /// Keeps the best `k`, in no particular order.
+    fn cut(&mut self) {
+        if self.buf.len() > self.k {
+            self.buf.select_nth_unstable_by(self.k - 1, best_first);
+            self.buf.truncate(self.k);
+            self.worst = Some(self.buf[self.k - 1]);
+        }
+    }
+
+    fn into_hits(mut self) -> Vec<Hit> {
+        self.cut();
+        self.buf.sort_unstable_by(best_first);
+        self.buf
     }
 }
 
@@ -145,21 +149,79 @@ impl VectorIndex for VectorFile {
         VectorFile::remove(self, rowids)
     }
     fn search(&self, query: &[f32], k: usize, filter: Option<Filter<'_>>) -> Result<Vec<Hit>> {
+        self.search_parts(query, k, filter, scan_threads(VectorFile::len(self), 0))
+    }
+}
+
+/// Fewest live vectors each thread of an exact scan gets: below twice this, one thread.
+const SLOTS_PER_THREAD: usize = 4000;
+/// Most threads an exact scan uses when `vectors.search_threads` is 0.
+const MAX_SCAN_THREADS: usize = 8;
+
+/// Threads for an exact scan over `live` vectors: one per [`SLOTS_PER_THREAD`], at least one,
+/// at most `max` (0: the smaller of [`MAX_SCAN_THREADS`] and the machine's parallelism).
+pub fn scan_threads(live: usize, max: usize) -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    let max = if max > 0 {
+        max
+    } else {
+        *CORES.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(MAX_SCAN_THREADS)
+        })
+    };
+    (live / SLOTS_PER_THREAD).clamp(1, max)
+}
+
+impl VectorFile {
+    /// Exact search with the slots split into `parts` contiguous ranges, each scanned on its own
+    /// thread. The result is the same, bit for bit, for every `parts`.
+    pub fn search_parts(
+        &self,
+        query: &[f32],
+        k: usize,
+        filter: Option<Filter<'_>>,
+        parts: usize,
+    ) -> Result<Vec<Hit>> {
         let dim = VectorFile::dim(self);
         check_query(query, dim)?;
-        let mut top = TopK::new(k);
         if k == 0 {
             return Ok(Vec::new());
         }
         let (data, owner) = self.slots();
-        let mut row = vec![0f32; dim];
-        for (slot, &rowid) in owner.iter().enumerate() {
-            if rowid == FREE || filter.is_some_and(|f| !f(rowid)) {
-                continue;
+        let scan = |start: usize, end: usize| {
+            let mut top = TopK::new(k);
+            let mut row = vec![0f32; dim];
+            for (slot, &rowid) in (start..end).zip(&owner[start..end]) {
+                if rowid == FREE || filter.is_some_and(|f| !f(rowid)) {
+                    continue;
+                }
+                data[slot * dim..(slot + 1) * dim].convert_to_f32_slice(&mut row);
+                top.push(rowid, dot(query, &row));
             }
-            data[slot * dim..(slot + 1) * dim].convert_to_f32_slice(&mut row);
-            top.push(rowid, dot(query, &row));
+            top
+        };
+        let per = owner.len().div_ceil(parts.max(1)).max(1);
+        if per >= owner.len() {
+            return Ok(scan(0, owner.len()).into_hits());
         }
+        let top = std::thread::scope(|s| {
+            let scan = &scan;
+            let others: Vec<_> = (per..owner.len())
+                .step_by(per)
+                .map(|start| s.spawn(move || scan(start, (start + per).min(owner.len()))))
+                .collect();
+            // The first range runs here.
+            let mut top = scan(0, per);
+            for part in others {
+                match part.join() {
+                    Ok(part) => part.buf.iter().for_each(|h| top.push(h.rowid, h.score)),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            top
+        });
         Ok(top.into_hits())
     }
 }

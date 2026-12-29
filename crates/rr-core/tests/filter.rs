@@ -463,6 +463,7 @@ fn small_namespace_not_crowded_out() {
 fn hnsw_route_with_filter_keeps_recall() {
     let mut f = open_with(|c| {
         c.vectors.hnsw_min = 500;
+        c.vectors.exact_max = 0;
         c.retrieval.chunk_candidates = 20;
         c.retrieval.w_bm25 = 0.0;
     });

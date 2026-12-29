@@ -29,7 +29,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 pub use file::{FREE, VectorFile, purge_file};
 pub use hnsw::{Hnsw, rescore};
-pub use index::{Filter, Hit, Int8Index, VectorIndex, dot};
+pub use index::{Filter, Hit, Int8Index, VectorIndex, dot, scan_threads};
 pub use state::{EmbedderState, aside_model, embedder_state, gc, set_embedder_state};
 
 use crate::codec::Dictionary;
@@ -38,10 +38,13 @@ use crate::error::{Error, Result};
 use crate::models::Embedder;
 use crate::store::{now_ms, text};
 
-/// Smallest search list for a filtered HNSW search: with a filter that follows the vectors'
-/// clusters (a namespace, say) the graph walk needs this much to keep recall@100 at 0.99 (1M
-/// vectors, filter keeping 20-80%).
-const FILTER_EXPANSION: usize = 8192;
+/// Search list of a filtered HNSW search over a filter that keeps everything; a filter that keeps
+/// less gets proportionally more (`FILTER_EXPANSION * live / accepted`), as the graph walk passes
+/// more rejected chunks per accepted one. With a filter that follows the vectors' clusters (a
+/// namespace, say) this keeps recall@100 at 0.993 or more at 40-100% (1M vectors). Recall of all
+/// 400 candidates the engine asks for is lower on synthetic clusters (0.981 at 40-50%); on 120k
+/// real vectors it is 0.996 or more.
+const FILTER_EXPANSION: usize = 1280;
 
 /// Chunks embedded per batch (one inference batch set, one file write, one transaction).
 pub const BATCH: usize = 64;
@@ -537,18 +540,21 @@ impl Vectors {
     ) -> Result<(Vec<Hit>, Route)> {
         let live = self.file.len();
         let f = filter.map(|(f, _)| f);
-        let selective =
-            filter.is_some_and(|(_, n)| (n as f64) < self.cfg.exact_share * live as f64);
-        if k == 0 || self.hnsw.is_empty() || live < self.cfg.hnsw_min || selective {
-            return Ok((VectorIndex::search(&self.file, query, k, f)?, Route::Exact));
+        let exact = filter.is_some_and(|(_, n)| {
+            n <= self.cfg.exact_max || (n as f64) < self.cfg.exact_share * live as f64
+        });
+        if k == 0 || self.hnsw.is_empty() || live < self.cfg.hnsw_min || exact {
+            let threads = scan_threads(live, self.cfg.search_threads);
+            return Ok((self.file.search_parts(query, k, f, threads)?, Route::Exact));
         }
         let accept = |r: i64| self.file.contains(r) && f.is_none_or(|f| f(r));
         let n = self.cfg.hnsw_oversample.max(1) * k;
         // A filter thins the graph walk, so it needs a long search list to keep recall.
-        let expansion = if filter.is_some() {
-            n.max(FILTER_EXPANSION).min(live)
-        } else {
-            n
+        let expansion = match filter {
+            Some((_, accepted)) => n
+                .max(FILTER_EXPANSION.saturating_mul(live) / accepted.max(1))
+                .min(live),
+            None => n,
         };
         let mut ids = self.hnsw.candidates(query, n, expansion, accept)?;
         let mark = self.hnsw.high_water();
