@@ -280,7 +280,59 @@ chunk and drawer sizes differ, so total time is the fairer figure: 244 s against
 - **Single query:** `scale search` on the 818-chunk store, 4 alternating runs each, `encode` p50
   8.9 to 9.9 ms before and 8.7 to 9.3 ms after (cold), within noise.
 
+### Faster filtered vector search (#29 part D)
+
+Changes: the exact f16 scan runs on up to 8 threads; a filter is searched exactly when it
+accepts at most `exact_max` (250,000) chunks or less than `exact_share` (0.4, was 0.5) of the
+live ones; above that HNSW uses a list of `max(3,200, 1280 * live / accepted)` (was 8,192).
+
+Old = `main`'s engine, new = this change, both built into the same folder and alternated, on
+copies of the stores, 1,000 queries; medians of 5 runs (100k), 3 (1M), 8 (1M `ns-0`). Same
+laptop as above. `ns-1` (25% of the store) is a new variant.
+
+`vector` p95 ms, old -> new (total p95):
+
+| variant | 100k | 1M |
+|---|---|---|
+| unfiltered | 63.3 -> 3.2 (78 -> 20) | 51.5 -> 20.7 (71 -> 42) |
+| ns-tiny | 0.8 -> 1.3 (15.6 -> 15.4) | 3.1 -> 1.5 (12 -> 11) |
+| ns-0 | 46.2 -> 5.3 (58 -> 24) | 59.6 -> 23.5 (84 -> 50) |
+| ns-1 | 9.5 -> 3.4 (26 -> 22) | 51.9 -> 28.3 (72 -> 64) |
+| window | 2.3 -> 1.8 (19 -> 17) | 10.5 -> 5.0 (30 -> 34) |
+
+- Targets for `ns-0` `vector` p95 (<= 10 ms at 100k, <= 25 ms at 1M): met. The 1M margin is
+  thin. Per-run new p95: 23.7, 17.8, 49.6, 24.1, 22.9, 23.3, 23.8, 23.4; in the 49.6 run the
+  old build was slow too (108 ms).
+- `ns-tiny` at 100k: `vector` 0.5 ms slower at p95, total unchanged.
+- "unfiltered" is not an unfiltered vector search: every engine search filters by namespace.
+  The truly unfiltered route is only `Engine::vector_search`; its routing is unchanged and its
+  exact scan is now parallel.
+
+**Parallel callers.** 4 processes on 4 store copies (2 on 2 at 1M, for memory): this shows CPU
+and memory contention between scan threads, not callers sharing one engine. Callers sharing an
+engine would queue: the vectors `Mutex` is held for the whole vector search, and `Engine` is not
+`Sync`. Medians of 3 runs, `vector` p95 (total p95), old -> new:
+
+| callers | ns-0 | ns-1 |
+|---|---|---|
+| 100k, 4 | 104.8 -> 10.5 (129 -> 52) | 13.1 -> 6.4 (38 -> 45) |
+| 1M, 2 | 63.2 -> 26.3 (87 -> 54) | 102.9 -> 30.8 (129 -> 68) |
+
+**Recall** of the index route against the exact scan, filtered, worst over shares 40-100%, with
+random filters and filters that follow the vectors' clusters:
+
+| data | recall@100, k=100 | recall@100, k=400 | recall@400, k=400 |
+|---|---|---|---|
+| 1M synthetic, random | 0.9938 | 0.9941 | 0.9931 |
+| 1M synthetic, cluster | 0.9935 | 0.9935 | 0.9811 |
+| 120k real (corpus-100k) | 0.9959 | 0.9971 | 0.9968 |
+
+Recall on the real 1M store was not measured. LoCoMo dialog dev (997 queries): ranked lists and
+every metric are identical to `main` (recall_frac@10 0.7375, recall_frac@1 0.4577, MRR 0.6028).
+
 ### Targets missed and the stage behind each
+
+Part B's results; after part D, search p95 at 100k and 1M is met (table above).
 
 | Target | Result | Stage |
 |---|---|---|
