@@ -42,7 +42,12 @@ Approximate nearest-neighbour search is the hottest part of retrieval. MemPalace
 ## Implementation notes (issue #21)
 - The HNSW index is usearch with int8 codes, inner product, M = 16 and expansion_add 128. Search rescores the top candidates with the f16 values from the `.rrv` file (`hnsw_oversample` 8). Its file `hnsw-<model id>.rri` has a 32-byte header with the high-water mark and a BLAKE3 check, then the usearch buffer. The buffer is loaded into RAM; mmap is not used yet, and #30 decides footprint and mmap.
 - On open, the index is loaded and caught up from the `.rrv` log using the lower of its own mark and the mark in SQLite (`index_state` `hnsw-<model>`). No re-embedding is needed. Every search also requires the row to be live in the `.rrv` file.
-- Routing: exact search below `hnsw_min` (20,000 vectors), or when a filter keeps less than `exact_share` (0.5) of the store. Filtered HNSW search uses a search list of 8,192. The index saves every `hnsw_save_every` (10,000) adds; close saves only when at least 1,000 adds are unsaved.
+- Routing: exact search below `hnsw_min` (20,000 vectors), or for a filtered search as in part D of #29 below. The index saves every `hnsw_save_every` (10,000) adds; close saves only when at least 1,000 adds are unsaved.
 - Deletion deletes the `.rri` file, because usearch keeps removed codes. Search stays exact until the index is rebuilt.
 - At most one aside file per model: before a damaged `.rrv` is set aside, older `vectors-<id>.rrv.corrupt-*` files of the same model are removed (#56). `gc` removes other models' aside files.
 - Measured on 1M synthetic vectors: recall@100 0.994 and p95 3.1 ms unfiltered. Worst filtered p95 is about 74 ms (filter keeps 50–60%). On 120k real bge-small vectors recall is 0.992. Build takes 87–135 s, the file is 533 MB, RSS grows by 635 MB, and open takes 0.6–2 s.
+
+## Implementation notes (issue #29, part D)
+- The exact f16 scan is split over up to min(8, available cores) scoped threads (`vectors.search_threads`, 0 = that default), at least 4,000 slots each. Results are identical to the one-thread scan, bit for bit.
+- A filtered search is exact when the filter accepts at most `exact_max` (250,000) chunks, or less than `exact_share` (0.4) of the live ones. Otherwise it uses HNSW with a search list of `max(candidates, 1280 * live / accepted)`, capped at `live`; the engine's 400 candidates with oversample 8 make it at least 3,200.
+- Why 0.4: on 1M synthetic vectors a list that passes recall@100 0.99 is slower than the parallel scan below about 40-50%. At 50% and more the index is faster on the real 1M store.

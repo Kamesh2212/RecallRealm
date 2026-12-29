@@ -41,8 +41,9 @@ use crate::store::{now_ms, text};
 /// Search list of a filtered HNSW search over a filter that keeps everything; a filter that keeps
 /// less gets proportionally more (`FILTER_EXPANSION * live / accepted`), as the graph walk passes
 /// more rejected chunks per accepted one. With a filter that follows the vectors' clusters (a
-/// namespace, say) this keeps recall@100 at 0.993 or more at 30-80% (1M vectors), and recall@400
-/// for the engine's 400 candidates, where the list is at least 3,200 anyway.
+/// namespace, say) this keeps recall@100 at 0.993 or more at 40-100% (1M vectors). Recall of all
+/// 400 candidates the engine asks for is lower on synthetic clusters (0.981 at 40-50%); on 120k
+/// real vectors it is 0.996 or more.
 const FILTER_EXPANSION: usize = 1280;
 
 /// Chunks embedded per batch (one inference batch set, one file write, one transaction).
