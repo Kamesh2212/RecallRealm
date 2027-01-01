@@ -17,3 +17,6 @@ The step 0 findings (bench/FINDINGS.md) showed that adding BM25 with equal weigh
 - Few parameters to tune, and each is tuned on held-in data only.
 - The reranker adds about 50–100 ms on CPU. It is skippable per query, and a "fast" profile disables it.
 - Every result carries a trace: which lists it came from, its ranks, weights, filter decisions and reranker score.
+
+## Note: rerank token budget (#29)
+Rerank time follows the tokens read, not the number of passages. One search now reranks at most `retrieval.rerank_budget_tokens` tokens (default 3,500, special tokens included, after the `rerank_max_tokens` cut), in fused order, never fewer than 10 sources; `rerank_depth` still caps the count and 0 removes the budget. Sources past the budget keep their fused order and carry no reranker score. Pairs run in batches of 4, sorted by token count. int8 scores depend slightly on what shares a batch. Dev quality moved within noise. Numbers: [FINDINGS](../../bench/FINDINGS.md), "Reranker token budget".

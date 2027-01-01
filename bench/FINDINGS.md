@@ -330,6 +330,65 @@ random filters and filters that follow the vectors' clusters:
 Recall on the real 1M store was not measured. LoCoMo dialog dev (997 queries): ranked lists and
 every metric are identical to `main` (recall_frac@10 0.7375, recall_frac@1 0.4577, MRR 0.6028).
 
+### Reranker token budget and token-sorted batches (#29 part E)
+
+Changes: pairs run in batches of 4 by token count (was 8, by byte length), and a search scores
+sources in fused order only until their pairs reach `retrieval.rerank_budget_tokens` (3,500),
+never fewer than 10. Budget 0 reranks what `main` did.
+
+Quality, dev split, `main`'s engine -> this change (paired bootstrap p):
+
+| set | metric | main | new | p |
+|---|---|---|---|---|
+| LoCoMo dialog (997) | R@10 | 0.7375 | 0.7363 | 0.61 |
+| | R@1 | 0.4577 | 0.4599 | 0.47 |
+| | MRR | 0.6028 | 0.6030 | 0.94 |
+| LongMemEval-S session (251) | R@5 | 0.9721 | 0.9681 | 0.72 |
+| | R@1 | 0.9084 | 0.9084 | 1.00 |
+| | MRR | 0.9357 | 0.9363 | 0.84 |
+
+Mean pairs scored per query (of the sources that would have been reranked): LoCoMo 68.6 of
+85.0, LongMemEval-S 24.1 of 47.1, corpus-100k (100 queries) 23.1 of 63.5, at 3,437 / 3,426 /
+3,176 tokens.
+
+Speed at corpus-100k, unfiltered, reranker on, i5-13450HX laptop, CPU only. Old and new
+builds alternated from one folder on one copy of the store; medians of 5 runs of 100 queries
+with 1,000 ms between searches (`scale search --pause-ms 1000`), and of 3 runs of 300 queries
+back to back. Warm pass, ms:
+
+| build | pacing | total p50 | total p95 | rerank p50 | rerank p95 |
+|---|---|---|---|---|---|
+| `main` | 1,000 ms | 417 | 631 | 401 | 618 |
+| new | 1,000 ms | 151 | 165 | 131 | 143 |
+| `main` | back to back | 417 | 648 | 399 | 634 |
+| new | back to back | 148 | 165 | 130 | 143 |
+
+**Missed:** total p95 165 ms (target 150), rerank p95 143 ms (target 125). Tokenising takes
+about 2 ms of the rerank stage; ONNX inference is the rest. The token budget was left at 3,500.
+
+**Gap to the offline scorer.** A Python onnxruntime scorer over the same model, batching and
+budget had predicted 105 / 110 ms (p50 / p95). To find the difference, throwaway builds were run
+paced (100 queries), each variant once per round, next to that scorer as a control on a dump of
+the engine's own 100 queries (not the query set behind 105 / 110). Runs with other processes
+using more than one core were repeated. Warm p95, round 1 / round 2, ms:
+
+| run | total p95 | rerank p95 |
+|---|---|---|
+| control (offline scorer, onnxruntime 1.32.0) | - | 121 / 141 |
+| engine as committed (onnxruntime 1.31.0) | 172 / 211 | 152 / 183 |
+| embedder intra-op spinning off | 212 / 213 | 180 / 185 |
+| embedder and reranker spinning off | 213 / 138 | 185 / 121 |
+| reranker 6 intra-op threads | 239 / 123 | 215 / 102 |
+| reranker 8 intra-op threads | 222 / 132 | 197 / 112 |
+| reranker 10 intra-op threads | 210 / 137 | 182 / 119 |
+
+No change was kept. Engine runs fall into two groups, about 125-175 and 210-250 ms, and the same
+setting lands in both (6 threads: 239 and 123). The slow stretch lasted several consecutive runs
+with other processes nearly idle, and `encode` slowed with it (about 12 ms against 10), so it
+looks like the machine's own speed state; the cause was not established. The variants therefore
+cannot be ranked, and how much of the gap to the control is the engine's remains open.
+Onnxruntime versions were not swapped.
+
 ### Targets missed and the stage behind each
 
 Part B's results; after part D, search p95 at 100k and 1M is met (table above).
@@ -338,7 +397,7 @@ Part B's results; after part D, search p95 at 100k and 1M is met (table above).
 |---|---|---|
 | Search p95 ≤ 20 / 50 / 100 ms | 40 / 404 / 10,012 ms (worst variant) | `fuse` |
 | Search p95 ≤ 100 ms at 1M, `ns-tiny` | 162 ms before part B2; 32 ms after | `bm25` (149 ms before, 1.0 ms after) |
-| Search p95 at 100k with reranker ≤ 150 ms | 878 ms | `rerank` (607 ms) and `fuse` (352 ms) |
+| Search p95 at 100k with reranker ≤ 150 ms | 878 ms; 165 ms after part E, still missed | `rerank` (607 ms) and `fuse` (352 ms); after part E `rerank` (143 ms) |
 | Ingest throughput higher than MemPalace | 28.1 vs 45.2 chunks/s before part C; 49.1 vs 42.0 after (244 s vs 324 s), met | embedding jobs |
 
 - **Why `fuse` is slow:** it includes `Engine::sources_of` (`crates/rr-core/src/engine.rs`).
@@ -346,7 +405,7 @@ Part B's results; after part D, search p95 at 100k and 1M is met (table above).
   starting from the candidate rowids. In a read-only test on the 100k store (Python sqlite 3.43,
   `ns-0`, 700 rowids), `chunk c CROSS JOIN source s` took 3.6 ms instead of 322 ms and returned
   the same rows. Fixed in part B1, see "After the source-lookup fix".
-- With the reranker on, `rerank` alone is over the 150 ms target.
+- With the reranker on, `rerank` alone was over the 150 ms target until part E.
 - Met: synchronous ingest ≤ 10 ms at all sizes; rebuild time lower than MemPalace (see the
   caveat above).
 - Not built, so not measured: hook call latency, wake-up context build, daemon cold start.
