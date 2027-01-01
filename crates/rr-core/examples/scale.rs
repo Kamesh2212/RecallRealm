@@ -8,6 +8,7 @@
 //!   postings  one run_jobs on the store (builds the keyword postings file)
 //!   measure   searches in fresh processes (--runs, --queries, --variants a,b, --rerank),
 //!             then rebuild, delete and ingest on a copy of the store
+//!             (--pause-ms N: sleep before each timed search, outside the timing)
 //! ```
 //!
 //! Every command prints one JSON object. Stores live in `<work>/<corpus name>/`.
@@ -17,7 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rr_core::config::Profile;
 use rr_core::engine::SearchOptions;
@@ -353,6 +354,7 @@ fn peak_rss_mb() -> Option<f64> {
 
 /// One process's measurement of `variant`: open, a cold pass over the queries, a warm one.
 /// `encoder` stands in for the configured embedder and reranker (tests).
+#[allow(clippy::too_many_arguments)]
 pub fn search_run(
     store: &Path,
     corpus: &Path,
@@ -360,6 +362,7 @@ pub fn search_run(
     variant: &str,
     rerank: bool,
     n: usize,
+    pause: Duration,
     encoder: Option<&dyn Encoder>,
 ) -> Result<Value> {
     let queries = queries(corpus, n)?;
@@ -404,6 +407,7 @@ pub fn search_run(
                 "ns-tiny" | "ns-0" | "ns-1" => variant,
                 _ => own,
             };
+            std::thread::sleep(pause);
             let start = Instant::now();
             let found = match encoder {
                 Some(e) => eng.search_traced_with(ns, text, K, "", e, None, &opts)?,
@@ -605,6 +609,10 @@ impl Args {
         )
     }
 
+    fn pause(&self) -> Duration {
+        Duration::from_millis(self.number("pause-ms", 0) as u64)
+    }
+
     fn number(&self, name: &str, default: usize) -> usize {
         self.flags
             .get(name)
@@ -697,7 +705,8 @@ fn child(args: &Args, variant: &str, rerank: bool) -> Result<Value> {
         .arg("--work")
         .arg(args.path("work"))
         .args(["--queries", &args.number("queries", 1000).to_string()])
-        .args(["--variants", variant]);
+        .args(["--variants", variant])
+        .args(["--pause-ms", &args.number("pause-ms", 0).to_string()]);
     if rerank {
         cmd.arg("--rerank");
     }
@@ -745,6 +754,7 @@ fn main() -> Result<()> {
                 .map_or("unfiltered", String::as_str),
             rerank,
             args.number("queries", 1000),
+            args.pause(),
             None,
         )?,
         "measure" => {
@@ -756,7 +766,9 @@ fn main() -> Result<()> {
             };
             let queries = args.number("queries", 1000);
             let stem = if rerank { "rerank" } else { "measure" };
-            let path = work.join(format!("{stem}.partial.json"));
+            // The pause is in the name, so a paced run does not resume a back-to-back one.
+            let pause_ms = args.number("pause-ms", 0);
+            let path = work.join(format!("{stem}-{pause_ms}ms.partial.json"));
             let mut checkpoint = Checkpoint::load(path, &build_id()?, runs, queries);
             let mut search = Map::new();
             for variant in &chosen {
@@ -770,6 +782,7 @@ fn main() -> Result<()> {
                 "rerank": rerank,
                 "runs": runs,
                 "queries": args.number("queries", 1000),
+                "pause_ms": pause_ms,
                 "search": search,
             });
             if !rerank {
