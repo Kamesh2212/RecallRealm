@@ -59,7 +59,8 @@ pub struct Hit {
     /// Score after fusion (RRF).
     pub score: f32,
     /// The cross-encoder's score when this source was reranked; `None` when reranking was off
-    /// or the source fell below `retrieval.rerank_depth`.
+    /// or the source fell below `retrieval.rerank_depth` or past
+    /// `retrieval.rerank_budget_tokens`.
     pub rerank: Option<f32>,
     /// Where the source stood in each list and after fusion.
     pub trace: HitTrace,
@@ -309,7 +310,8 @@ impl Engine {
                 models::register(store.conn(), spec)?;
                 Some(
                     Reranker::new(spec, model_options(&config))
-                        .with_max_tokens(config.retrieval.rerank_max_tokens),
+                        .with_max_tokens(config.retrieval.rerank_max_tokens)
+                        .with_budget(config.retrieval.rerank_budget_tokens),
                 )
             }
             None => None,
@@ -1274,7 +1276,8 @@ impl Engine {
             .map(|r| texts.get(r).map_or("", String::as_str))
             .collect();
         let scored = scorer.score(query, &passages).and_then(|scores| {
-            if scores.len() == depth {
+            // A prefix is fine (the reranker's token budget).
+            if (1..=depth).contains(&scores.len()) {
                 Ok(scores)
             } else {
                 Err(Error::Model {
@@ -1303,17 +1306,18 @@ impl Engine {
             Err(e) => return Err(e),
         };
         // Stable sort: equal scores keep their fused order.
-        let mut order: Vec<usize> = (0..depth).collect();
+        let scored = scores.len();
+        let mut order: Vec<usize> = (0..scored).collect();
         order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
         let mut fused: Vec<Option<(String, f32)>> = fused.into_iter().map(Some).collect();
         let mut hits = Vec::with_capacity(k.min(fused.len()));
-        for i in order.into_iter().chain(depth..fused.len()).take(k) {
+        for i in order.into_iter().chain(scored..fused.len()).take(k) {
             let (source, score) = fused[i].take().expect("each index once");
             hits.push(Hit {
                 trace: trace_of(&source, i),
                 source,
                 score,
-                // Only head indices (< depth) have a score.
+                // Only the scored head has a score.
                 rerank: scores.get(i).copied(),
             });
         }

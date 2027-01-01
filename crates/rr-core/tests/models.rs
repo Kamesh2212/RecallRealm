@@ -596,6 +596,37 @@ fn real_reranker_orders_relevant_first() {
 
 #[test]
 #[ignore = "downloads the ms-marco reranker; run with --release"]
+fn real_reranker_batch_of_one_equals_the_pair_alone() {
+    let query = "Where did Caroline move from four years ago?";
+    let passage = "Caroline said she moved here from Sweden four years ago.";
+    let r = reranker("ms-minilm", None);
+    // The second passage's batch of one (a fifth pair) runs with the same padding as alone.
+    let long = "We need to buy milk, eggs and bread before the weekend. ".repeat(4);
+    let five = [long.as_str(), &long, &long, &long, passage];
+    let got = r.score(query, &five).unwrap();
+    assert_eq!(got[4], r.score(query, &[passage]).unwrap()[0]);
+}
+
+#[test]
+#[ignore = "downloads the ms-marco reranker; run with --release"]
+fn real_reranker_budget_scores_a_prefix() {
+    let query = "Where did Caroline move from four years ago?";
+    // About 300 words, so each pair is cut at 256 tokens.
+    let long = "The match ended two all after extra time and the crowd went home. ".repeat(22);
+    let passages = vec![long.as_str(); 30];
+    let budget = |tokens| {
+        let r = reranker("ms-minilm", None)
+            .with_max_tokens(256)
+            .with_budget(tokens);
+        r.score(query, &passages).unwrap().len()
+    };
+    assert_eq!(budget(0), 30);
+    assert_eq!(budget(3500), 13);
+    assert_eq!(budget(100), 10);
+}
+
+#[test]
+#[ignore = "downloads the ms-marco reranker; run with --release"]
 fn real_reranker_unloads_after_idle() {
     let rss = || memory_stats::memory_stats().unwrap().physical_mem as f64 / 1048576.0;
     let idle = Duration::from_millis(300);

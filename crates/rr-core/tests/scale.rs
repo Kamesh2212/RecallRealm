@@ -80,7 +80,17 @@ fn scale_smoke_report_has_every_field() {
 
     for variant in scale::VARIANTS {
         let run = || {
-            scale::search_run(&store, &data, cfg.clone(), variant, false, 2, Some(&fake)).unwrap()
+            scale::search_run(
+                &store,
+                &data,
+                cfg.clone(),
+                variant,
+                false,
+                2,
+                std::time::Duration::ZERO,
+                Some(&fake),
+            )
+            .unwrap()
         };
         let report = scale::median(&[run(), run(), run()]);
         for pass in ["cold", "warm"] {

@@ -6,6 +6,7 @@
 //! that already holds them; after that nothing leaves the machine. Every model in use is
 //! recorded in the store's `model` table, so each vector can name the model that produced it.
 
+mod batch;
 mod catalogue;
 mod embedder;
 mod fetch;
