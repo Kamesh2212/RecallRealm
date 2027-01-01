@@ -21,10 +21,34 @@ use crate::error::Result;
 /// 8 and 16 (#29).
 const BATCH: usize = 4;
 
+/// Pairs tokenised at a time while filling the budget.
+const TOKENISE: usize = 16;
+
+/// Pairs scored whatever the budget.
+const MIN_SCORED: usize = 10;
+
+/// How many of the pairs with these token counts, in fused order, a budget of `budget` tokens
+/// scores: up to the first that would pass it (0: all), never fewer than [`MIN_SCORED`].
+fn within_budget(lengths: &[usize], budget: usize) -> usize {
+    if budget == 0 {
+        return lengths.len();
+    }
+    let mut sum = 0;
+    let fits = lengths
+        .iter()
+        .take_while(|&&l| {
+            sum += l;
+            sum <= budget
+        })
+        .count();
+    fits.max(MIN_SCORED.min(lengths.len()))
+}
+
 /// Scores passages against a query; higher is more relevant. [`Reranker`] is the real one; tests
 /// use fakes.
 pub trait PairScorer: Send + Sync {
-    /// One score per passage, in order.
+    /// One score per passage, in order, for all of them or for a prefix of them (a token
+    /// budget): at least one score if there are passages, never more than one per passage.
     fn score(&self, query: &str, passages: &[&str]) -> Result<Vec<f32>>;
 }
 
@@ -34,6 +58,8 @@ pub struct Reranker {
     model: LazyModel,
     /// Cap on tokens per pair (0: the model's own maximum).
     max_tokens: usize,
+    /// Tokens scored per query (0: no limit).
+    budget: usize,
 }
 
 impl Reranker {
@@ -43,6 +69,7 @@ impl Reranker {
         Self {
             model: LazyModel::new(spec, opts),
             max_tokens: 0,
+            budget: 0,
         }
     }
 
@@ -51,6 +78,14 @@ impl Reranker {
     /// above it has no effect.
     pub fn with_max_tokens(mut self, max: usize) -> Self {
         self.max_tokens = max;
+        self
+    }
+
+    /// Scores only a prefix of the passages: those whose pairs (after the
+    /// [`Reranker::with_max_tokens`] cut, special tokens included) add up to at most `tokens`,
+    /// and never fewer than the first 10. 0 scores all.
+    pub fn with_budget(mut self, tokens: usize) -> Self {
+        self.budget = tokens;
         self
     }
 
@@ -85,18 +120,33 @@ impl Reranker {
         self.model.unload_if_idle(now)
     }
 
-    /// The relevance logit of each passage for `query`, in order.
+    /// The relevance logit of each passage for `query`, in order; with a budget
+    /// ([`Reranker::with_budget`]), of a prefix of them.
     pub fn score(&self, query: &str, passages: &[&str]) -> Result<Vec<f32>> {
         if passages.is_empty() {
             return Ok(Vec::new());
         }
         let spec = self.model.spec();
-        let mut out = vec![0f32; passages.len()];
+        let mut out = Vec::new();
         self.model.with(|model| {
             cap_pairs(&mut model.tokenizer, self.max_tokens)
                 .map_err(|e| model_err(spec, format!("tokenizer: {e}")))?;
-            let pairs = pairs(query, passages);
-            let (encodings, padding) = tokenise(spec, &mut model.tokenizer, pairs)?;
+            // In fused order, in groups, until the budget is decided: long passages past it
+            // are not tokenised.
+            let mut encodings = Vec::new();
+            let mut lengths = Vec::new();
+            let mut padding = PaddingParams::default();
+            for group in passages.chunks(TOKENISE) {
+                let (group, p) = tokenise(spec, &mut model.tokenizer, pairs(query, group))?;
+                lengths.extend(group.iter().map(Encoding::len));
+                encodings.extend(group);
+                padding = p;
+                if within_budget(&lengths, self.budget) < lengths.len() {
+                    break;
+                }
+            }
+            encodings.truncate(within_budget(&lengths, self.budget));
+            out = vec![0f32; encodings.len()];
             for (batch, tensors) in batches(&encodings, &padding) {
                 for (i, s) in batch.into_iter().zip(run(spec, model, &tensors)?) {
                     out[i] = s;
@@ -265,6 +315,26 @@ mod tests {
         assert_eq!(got[1].1.padded.width, 5);
         assert_eq!(got[1].1.padded.ids, [1, 4, 2, 9, 2, 1, 4, 2, 2, 0]);
         assert_eq!(got[1].1.type_ids, [0, 0, 0, 1, 1, 0, 0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn budget_takes_a_prefix_of_at_least_ten() {
+        let lens = [100usize; 20];
+        // Exact fit, then one token short of the next pair.
+        assert_eq!(within_budget(&lens, 1200), 12);
+        assert_eq!(within_budget(&lens, 1199), 11);
+        // The first pair over the budget stops it: later, shorter ones are not picked.
+        let mut mixed = vec![100; 12];
+        mixed.extend([900, 1, 1]);
+        assert_eq!(within_budget(&mixed, 1300), 12);
+        // Never fewer than 10, even when one pair is larger than the whole budget.
+        assert_eq!(within_budget(&lens, 500), 10);
+        assert_eq!(within_budget(&[5000; 20], 3500), 10);
+        // Fewer than 10 sources: all of them.
+        assert_eq!(within_budget(&[100; 7], 50), 7);
+        assert_eq!(within_budget(&[], 50), 0);
+        // No budget.
+        assert_eq!(within_budget(&lens, 0), 20);
     }
 
     #[test]

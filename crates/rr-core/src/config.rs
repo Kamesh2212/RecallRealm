@@ -218,6 +218,12 @@ pub struct Retrieval {
     /// `ms-minilm`). Default 256: no measurable loss on either dev set (#25), and it bounds the
     /// cost of a long chunk.
     pub rerank_max_tokens: usize,
+    /// Tokens the reranker reads per search, special tokens included, after the
+    /// `rerank_max_tokens` cut: sources are scored in fused order until their pairs would pass
+    /// it, but never fewer than the first 10; the rest keep their fused order. 0 is no budget;
+    /// `rerank_depth` still caps the count. Default 3500, which bounds rerank time (#29).
+    /// Unlike `budget_tokens`, it has nothing to do with packing.
+    pub rerank_budget_tokens: usize,
     /// Default retrieval profile; a search can override it ([`crate::engine::SearchOptions`]).
     pub profile: Profile,
     /// Token budget of [`crate::engine::Engine::pack`] when the call sets none; a passage's
@@ -266,6 +272,7 @@ impl Default for Retrieval {
             aggregation: Aggregation::Max,
             rerank_depth: 100,
             rerank_max_tokens: 256,
+            rerank_budget_tokens: 3500,
             profile: Profile::Quality,
             budget_tokens: 2000,
             mmr_lambda: 0.9,

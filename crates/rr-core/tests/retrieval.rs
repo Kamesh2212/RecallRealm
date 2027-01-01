@@ -467,6 +467,32 @@ impl PairScorer for Reverses {
     }
 }
 
+/// Scores only the first `.0` passages, later ones higher: a token budget's prefix.
+struct Partial(usize);
+
+impl PairScorer for Partial {
+    fn score(&self, _query: &str, passages: &[&str]) -> rr_core::Result<Vec<f32>> {
+        Ok((0..self.0.min(passages.len())).map(|i| i as f32).collect())
+    }
+}
+
+#[test]
+fn partial_scores_rerank_the_head_and_keep_the_tail_fused() {
+    let (f, _) = memo_docs(|c| c.retrieval.rerank_depth = 10);
+    let base = search(&f.eng, "personal", "memo", 12);
+    let hits = reranked(&f.eng, 12, &Partial(3), None);
+    let mut want = ids(&base);
+    want[..3].reverse();
+    assert_eq!(ids(&hits), want);
+    for (i, h) in hits.iter().enumerate() {
+        assert_eq!(h.rerank.is_some(), i < 3, "rank {i}");
+    }
+    assert_eq!(hits[0].rerank, Some(2.0));
+    // k larger than the scored head takes the rest from the fused order; smaller cuts it.
+    assert_eq!(ids(&reranked(&f.eng, 5, &Partial(3), None)), want[..5]);
+    assert_eq!(ids(&reranked(&f.eng, 2, &Partial(3), None)), want[..2]);
+}
+
 #[test]
 fn hit_trace_fused_rank_survives_rerank() {
     let (f, _) = memo_docs(|c| c.retrieval.rerank_depth = 12);

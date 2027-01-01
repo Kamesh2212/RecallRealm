@@ -12,6 +12,7 @@ Spec syntax (for --system):  recallrealm:key=value,key=value
   rerank=ms-minilm  models.reranker (`none`: no reranker)
   depth=20          retrieval.rerank_depth: fused sources the reranker rescores (0: off)
   maxtok=0          retrieval.rerank_max_tokens: tokens per reranked pair (0: model maximum)
+  rbudget=3500      retrieval.rerank_budget_tokens: tokens reranked per search (0: no budget)
   profile=quality   retrieval.profile (quality | fast; fast skips the reranker)
   mmr=0.7           retrieval.mmr_lambda: packing's relevance/novelty trade-off (1: no MMR)
   merge=1           retrieval.merge_spans (0 | 1)
@@ -62,6 +63,8 @@ def parse_spec(spec: str) -> dict:
             put("retrieval", "rerank_depth", int(value))
         elif key == "maxtok":
             put("retrieval", "rerank_max_tokens", int(value))
+        elif key == "rbudget":
+            put("retrieval", "rerank_budget_tokens", int(value))
         elif key == "profile":
             if value not in ("quality", "fast"):
                 raise SystemExit(f"recallrealm: profile must be quality or fast, not {value!r}")

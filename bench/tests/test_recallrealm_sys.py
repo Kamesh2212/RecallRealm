@@ -32,6 +32,7 @@ def test_parse_spec_reranker_keys():
         "models": {"reranker": "ms-minilm"},
         "retrieval": {"rerank_depth": 30, "rerank_max_tokens": 256, "profile": "fast"},
     }
+    assert parse_spec("rbudget=0") == {"retrieval": {"rerank_budget_tokens": 0}}
     assert parse_spec("rerank=none,profile=quality") == {
         "models": {"reranker": None},
         "retrieval": {"profile": "quality"},

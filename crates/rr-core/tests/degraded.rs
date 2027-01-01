@@ -83,12 +83,12 @@ impl PairScorer for Flaky {
     }
 }
 
-/// Scores the wrong number of passages.
-struct Short;
+/// Returns this many scores whatever it is asked for.
+struct Count(usize);
 
-impl PairScorer for Short {
+impl PairScorer for Count {
     fn score(&self, _: &str, _: &[&str]) -> rr_core::Result<Vec<f32>> {
-        Ok(vec![1.0])
+        Ok(vec![1.0; self.0])
     }
 }
 
@@ -232,9 +232,14 @@ fn wrong_score_count_keeps_fused_order() {
     let s = Store::new(30);
     let eng = s.open();
     let base = traced(&eng, Q, None);
-    let t = traced(&eng, Q, Some(&Short));
-    assert_eq!(t.query.rerank, Stage::Off(Off::Unavailable));
-    assert_eq!(t.hits, base.hits);
+    // None at all, and one more than the passages (30 sources, depth 100).
+    drop(eng);
+    for count in [0, 31] {
+        let eng = s.open();
+        let t = traced(&eng, Q, Some(&Count(count)));
+        assert_eq!(t.query.rerank, Stage::Off(Off::Unavailable), "{count}");
+        assert_eq!(t.hits, base.hits, "{count}");
+    }
 }
 
 #[test]
