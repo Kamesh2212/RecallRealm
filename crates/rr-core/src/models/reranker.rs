@@ -9,16 +9,17 @@
 use std::time::Instant;
 
 use ort::value::Tensor;
-use tokenizers::{EncodeInput, Encoding, Tokenizer};
+use tokenizers::{EncodeInput, Encoding, PaddingParams, Tokenizer};
 
 use super::ModelSpec;
+use super::batch::{Padded, column, longest_first, pad, tokenise};
 use super::fetch::model_err;
 use super::lazy::{EmbedderOptions, LazyModel, Loaded};
 use crate::error::Result;
 
-/// Pairs per inference call. A batch pads to its longest pair, so small batches of
-/// length-sorted pairs waste less; 8 was fastest on real LoCoMo pairs (1-32 measured, #25).
-const BATCH: usize = 8;
+/// Pairs per inference call, sorted by token count so a batch carries little padding; 4 beat
+/// 8 and 16 (#29).
+const BATCH: usize = 4;
 
 /// Scores passages against a query; higher is more relevant. [`Reranker`] is the real one; tests
 /// use fakes.
@@ -90,16 +91,14 @@ impl Reranker {
             return Ok(Vec::new());
         }
         let spec = self.model.spec();
-        // Similar lengths batch together, so less padding is computed; scores go back in order.
-        let mut order: Vec<usize> = (0..passages.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(passages[i].len()));
         let mut out = vec![0f32; passages.len()];
         self.model.with(|model| {
             cap_pairs(&mut model.tokenizer, self.max_tokens)
                 .map_err(|e| model_err(spec, format!("tokenizer: {e}")))?;
-            for batch in order.chunks(BATCH) {
-                let texts: Vec<&str> = batch.iter().map(|&i| passages[i]).collect();
-                for (&i, s) in batch.iter().zip(run(spec, model, query, &texts)?) {
+            let pairs = pairs(query, passages);
+            let (encodings, padding) = tokenise(spec, &mut model.tokenizer, pairs)?;
+            for (batch, tensors) in batches(&encodings, &padding) {
+                for (i, s) in batch.into_iter().zip(run(spec, model, &tensors)?) {
                     out[i] = s;
                 }
             }
@@ -128,62 +127,47 @@ fn cap_pairs(tokenizer: &mut Tokenizer, max: usize) -> tokenizers::Result<()> {
     Ok(())
 }
 
-/// Tokenises `(query, passage)` pairs with special tokens, padding and truncation as the
-/// tokenizer is configured.
-fn encode_pairs(
-    tokenizer: &Tokenizer,
-    query: &str,
-    passages: &[&str],
-) -> tokenizers::Result<Vec<Encoding>> {
-    let inputs: Vec<EncodeInput<'_>> = passages
+/// `(query, passage)` sentence pairs for the tokenizer.
+fn pairs<'s>(query: &'s str, passages: &[&'s str]) -> Vec<EncodeInput<'s>> {
+    passages
         .iter()
         .map(|&p| EncodeInput::Dual(query.into(), p.into()))
-        .collect();
-    tokenizer.encode_batch(inputs, true)
+        .collect()
 }
 
-/// Row-major `[b, s]` input ids, attention mask and token type ids of a padded batch. The type
-/// ids are the encodings' own (0 for the query segment, 1 for the passage): a cross-encoder
-/// needs them, unlike the embedder, which sends zeros.
+/// One padded batch of pairs. The type ids are the encodings' own (0 for the query segment, 1
+/// for the passage, 0 for padding): a cross-encoder needs them, unlike the embedder.
 struct PairTensors {
-    b: usize,
-    s: usize,
-    ids: Vec<i64>,
-    mask: Vec<i64>,
+    padded: Padded,
     type_ids: Vec<i64>,
 }
 
-fn pair_tensors(enc: &[Encoding]) -> PairTensors {
-    let (b, s) = (enc.len(), enc.first().map_or(0, Encoding::len));
-    let mut t = PairTensors {
-        b,
-        s,
-        ids: Vec::with_capacity(b * s),
-        mask: Vec::with_capacity(b * s),
-        type_ids: Vec::with_capacity(b * s),
-    };
-    for e in enc {
-        t.ids.extend(e.get_ids().iter().map(|&x| i64::from(x)));
-        t.mask
-            .extend(e.get_attention_mask().iter().map(|&x| i64::from(x)));
-        t.type_ids
-            .extend(e.get_type_ids().iter().map(|&x| i64::from(x)));
-    }
-    t
+fn pair_tensors(enc: &[&Encoding], padding: &PaddingParams) -> PairTensors {
+    let ids: Vec<&[u32]> = enc.iter().map(|e| e.get_ids()).collect();
+    let types: Vec<&[u32]> = enc.iter().map(|e| e.get_type_ids()).collect();
+    let padded = pad(&ids, padding);
+    let type_ids = column(&types, padded.width, padding.pad_type_id, padding.direction);
+    PairTensors { padded, type_ids }
 }
 
-/// One inference call: the logit of each `(query, passage)` pair.
-fn run(spec: &ModelSpec, model: &mut Loaded, query: &str, passages: &[&str]) -> Result<Vec<f32>> {
+/// The batches to run, longest pairs first, each with the positions its scores belong to.
+fn batches(encodings: &[Encoding], padding: &PaddingParams) -> Vec<(Vec<usize>, PairTensors)> {
+    let lengths: Vec<usize> = encodings.iter().map(Encoding::len).collect();
+    longest_first(&lengths)
+        .chunks(BATCH)
+        .map(|batch| {
+            let enc: Vec<&Encoding> = batch.iter().map(|&i| &encodings[i]).collect();
+            (batch.to_vec(), pair_tensors(&enc, padding))
+        })
+        .collect()
+}
+
+/// One inference call: the logit of each pair of `batch`.
+fn run(spec: &ModelSpec, model: &mut Loaded, batch: &PairTensors) -> Result<Vec<f32>> {
     let ort_err = |e: ort::Error| model_err(spec, format!("onnx runtime: {e}"));
-    let enc = encode_pairs(&model.tokenizer, query, passages)
-        .map_err(|e| model_err(spec, format!("tokenizer: {e}")))?;
-    let PairTensors {
-        b,
-        s,
-        ids,
-        mask,
-        type_ids,
-    } = pair_tensors(&enc);
+    let (b, s) = (batch.padded.rows, batch.padded.width);
+    let (ids, mask) = (batch.padded.ids.clone(), batch.padded.mask.clone());
+    let type_ids = batch.type_ids.clone();
     let mut inputs: Vec<(&str, ort::session::SessionInputValue<'_>)> = vec![(
         "input_ids",
         Tensor::from_array(([b, s], ids)).map_err(ort_err)?.into(),
@@ -244,19 +228,43 @@ mod tests {
         tok
     }
 
+    /// [`pairs`] tokenised unpadded, as the reranker does it.
+    fn encode(tok: &mut Tokenizer, query: &str, passages: &[&str]) -> Vec<Encoding> {
+        let spec = crate::models::reranker_spec("ms-minilm").unwrap();
+        tokenise(spec, tok, pairs(query, passages)).unwrap().0
+    }
+
     #[test]
     fn pair_tokenisation_sets_type_ids() {
-        let tok = tiny_tokenizer();
-        let enc = encode_pairs(&tok, "who won", &["bob did", "the cup the cup"]).unwrap();
-        let t = pair_tensors(&enc);
+        let mut tok = tiny_tokenizer();
+        let enc = encode(&mut tok, "who won", &["bob did", "the cup the cup"]);
+        assert!(tok.get_padding().is_some(), "padding is restored");
+        let both: Vec<&Encoding> = enc.iter().collect();
+        let t = pair_tensors(&both, &PaddingParams::default());
         // Row 0: [CLS] who won [SEP] bob did [SEP] [PAD]; row 1 is the longest at 8 tokens.
-        assert_eq!((t.b, t.s), (2, 8));
-        assert_eq!(&t.ids[..8], &[1, 4, 5, 2, 8, 9, 2, 0]);
+        assert_eq!((t.padded.rows, t.padded.width), (2, 8));
+        assert_eq!(&t.padded.ids[..8], &[1, 4, 5, 2, 8, 9, 2, 0]);
         assert_eq!(&t.type_ids[..8], &[0, 0, 0, 0, 1, 1, 1, 0]);
-        assert_eq!(&t.mask[..8], &[1, 1, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(&t.padded.mask[..8], &[1, 1, 1, 1, 1, 1, 1, 0]);
         // Row 1: 2 + 4 + 3 specials = 9 > 8, truncated longest-first: the passage loses a token.
-        assert_eq!(&t.ids[8..], &[1, 4, 5, 2, 6, 7, 6, 2]);
+        assert_eq!(&t.padded.ids[8..], &[1, 4, 5, 2, 6, 7, 6, 2]);
         assert_eq!(&t.type_ids[8..], &[0, 0, 0, 0, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn batches_run_longest_first_and_keep_their_positions() {
+        let mut tok = tiny_tokenizer();
+        // 5, 7, 4, 7, 5 and 6 tokens.
+        let passages = ["bob", "the cup bob", "", "did the cup", "did", "the cup"];
+        let enc = encode(&mut tok, "who", &passages);
+        let got = batches(&enc, &PaddingParams::default());
+        let order: Vec<Vec<usize>> = got.iter().map(|(i, _)| i.clone()).collect();
+        assert_eq!(order, [vec![1, 3, 5, 0], vec![4, 2]]);
+        // Each batch is padded to its own longest pair.
+        assert_eq!(got[0].1.padded.width, 7);
+        assert_eq!(got[1].1.padded.width, 5);
+        assert_eq!(got[1].1.padded.ids, [1, 4, 2, 9, 2, 1, 4, 2, 2, 0]);
+        assert_eq!(got[1].1.type_ids, [0, 0, 0, 1, 1, 0, 0, 0, 1, 0]);
     }
 
     #[test]
@@ -267,7 +275,7 @@ mod tests {
         cap_pairs(&mut tok, 100).unwrap();
         assert_eq!(tok.get_truncation().unwrap().max_length, 8);
         cap_pairs(&mut tok, 7).unwrap();
-        let enc = encode_pairs(&tok, "who won", &["the cup the cup"]).unwrap();
+        let enc = encode(&mut tok, "who won", &["the cup the cup"]);
         // [CLS] who won [SEP] the cup [SEP]: the query (half the budget or less) stays whole.
         assert_eq!(enc[0].get_ids(), &[1, 4, 5, 2, 6, 7, 2]);
         cap_pairs(&mut tok, 7).unwrap();
@@ -350,11 +358,9 @@ mod tests {
         // Token lengths per batch (unpadded), at the model's 512.
         let (_, m) = open("ms-minilm", 0, Opt::Level3, 512);
         let mut unpadded = m.tokenizer.clone();
-        unpadded.with_padding(None);
         for (q, ps) in &sets {
             let refs: Vec<&str> = ps.iter().map(String::as_str).collect();
-            let lens: Vec<usize> = encode_pairs(&unpadded, q, &refs)
-                .unwrap()
+            let lens: Vec<usize> = encode(&mut unpadded, q, &refs)
                 .iter()
                 .map(Encoding::len)
                 .collect();
@@ -392,13 +398,15 @@ mod tests {
                     let mut refs: Vec<&str> = ps.iter().map(String::as_str).collect();
                     refs.sort_by_key(|p| std::cmp::Reverse(p.len()));
                     let t = Instant::now();
-                    for b in refs.chunks(batch) {
-                        encode_pairs(&m.tokenizer, q, b).unwrap();
-                    }
+                    let encoded: Vec<_> = refs
+                        .chunks(batch)
+                        .map(|b| tokenise(spec, &mut m.tokenizer, pairs(q, b)).unwrap())
+                        .collect();
                     let tok = t.elapsed().as_secs_f64() * 1e3;
                     let t = Instant::now();
-                    for b in refs.chunks(batch) {
-                        run(spec, &mut m, q, b).unwrap();
+                    for (enc, padding) in &encoded {
+                        let enc: Vec<&Encoding> = enc.iter().collect();
+                        run(spec, &mut m, &pair_tensors(&enc, padding)).unwrap();
                     }
                     if rep > 0 {
                         // rep 0 warms up
