@@ -173,7 +173,17 @@ pub fn purge_vectors(conn: &Connection, dir: &Path, skip: &[&Path], chunks: &[i6
     Ok(())
 }
 
-/// Separators repaired in place and keyword tables rewritten by [`scrub`], since the process began.
+/// What one [`scrub`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Scrubbed {
+    /// Separators moved in place.
+    pub repaired: u64,
+    /// Keyword tables rewritten (two segments, `optimize`).
+    pub rewritten: u64,
+}
+
+/// Separators repaired in place and keyword tables rewritten by every [`scrub`], since the process
+/// began. For the `scale` example only: tests that run in parallel must use what [`scrub`] returns.
 static REPAIRED: AtomicU64 = AtomicU64::new(0);
 static REWRITTEN: AtomicU64 = AtomicU64::new(0);
 
@@ -198,7 +208,7 @@ pub fn counters() -> (u64, u64) {
 /// one-segment index is left alone by `optimize`). With `removed` `None` (a deletion a crash cut
 /// short: what was removed is unknown) both tables are rewritten. Everything runs in one
 /// transaction before the checkpoint; a piece that is still there afterwards is an error.
-pub fn scrub(conn: &Connection, removed: Option<&keyword::Removed>) -> Result<()> {
+pub fn scrub(conn: &Connection, removed: Option<&keyword::Removed>) -> Result<Scrubbed> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     tx.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS temp.rr_kw_v USING fts5vocab(main, kw, row);
@@ -206,12 +216,14 @@ pub fn scrub(conn: &Connection, removed: Option<&keyword::Removed>) -> Result<()
     )?;
     let kw = removed.map(|r| r.words.as_slice());
     let code = removed.map(|r| r.grams.as_slice());
-    let done = repair(&tx, "kw", "kw_idx", "rr_kw_v", kw)
-        .and_then(|()| repair(&tx, "kw_code", "kw_code_idx", "rr_code_v", code));
+    let mut did = Scrubbed::default();
+    let done = repair(&tx, "kw", "kw_idx", "rr_kw_v", kw, &mut did)
+        .and_then(|()| repair(&tx, "kw_code", "kw_code_idx", "rr_code_v", code, &mut did));
     tx.execute_batch("DROP TABLE IF EXISTS temp.rr_kw_v; DROP TABLE IF EXISTS temp.rr_code_v;")?;
     done?;
     tx.commit()?;
-    checkpoint(conn)
+    checkpoint(conn)?;
+    Ok(did)
 }
 
 /// Truncates the WAL.
@@ -229,8 +241,10 @@ fn repair(
     idx: &str,
     vocab: &str,
     pieces: Option<&[Vec<u8>]>,
+    did: &mut Scrubbed,
 ) -> Result<()> {
     let Some(pieces) = pieces else {
+        did.rewritten += 1;
         return rewrite(tx, table);
     };
     if pieces.is_empty() {
@@ -239,12 +253,15 @@ fn repair(
     let leaks = find_leaks(tx, idx, vocab, pieces)?;
     let mut need_rewrite = false;
     for (seg, term) in &leaks {
-        if !move_separator(tx, idx, vocab, *seg, term)? {
+        if move_separator(tx, idx, vocab, *seg, term)? {
+            did.repaired += 1;
+        } else {
             need_rewrite = true;
         }
     }
     if need_rewrite {
         rewrite(tx, table)?;
+        did.rewritten += 1;
     }
     if !leaks.is_empty() && !find_leaks(tx, idx, vocab, pieces)?.is_empty() {
         return Err(Error::Corrupt(format!(

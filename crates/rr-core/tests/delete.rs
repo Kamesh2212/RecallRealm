@@ -767,28 +767,215 @@ fn separators_are_repaired_on_every_delete_not_only_the_first() {
     assert!(!keyword_rowids(&eng, &keep[100]).is_empty());
 }
 
-/// The separator of a deleted run that has no live term after it cannot be moved in place (there
-/// is nothing to move it to): the index is rewritten instead.
-#[test]
-fn a_separator_with_no_live_successor_forces_a_rewrite() {
+/// A store with a multi-leaf `kw_idx`: 6,000 live words `qzjxkwvbhmptNNNNN`.
+fn planted_store() -> (tempfile::TempDir, tempfile::TempDir, Engine, Vec<String>) {
     let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let mut c = config(false, models.path());
     c.chunking.max_chars = 600;
     let mut eng = Engine::open(dir.path(), c).unwrap();
     let keep = run_words(0..6000);
-    let last: Vec<String> = (0..300).map(|i| format!("zzzzzzzzzzzz{i:05}")).collect();
-    eng.ingest(
-        "personal",
-        &[ascii_doc("keep", &keep), ascii_doc("last", &last)],
-    )
-    .unwrap();
+    eng.ingest("personal", &[ascii_doc("keep", &keep)]).unwrap();
     eng.run_jobs_with(&Fake).unwrap();
-    let wins = only_in(&last, &keep);
-    assert!(!leaks(dir.path(), &wins).is_empty());
-    let before = delete::counters();
-    assert!(eng.delete("personal", "last").unwrap());
-    assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
-    assert!(delete::counters().1 > before.1, "no rewrite was needed?");
+    (dir, models, eng, keep)
+}
+
+/// Adjacent rows `(segid, term, next term)` of `kw_idx`, terms with their leading `0`.
+fn idx_pairs(conn: &Connection) -> Vec<(i64, Vec<u8>, Vec<u8>)> {
+    let rows: Vec<(i64, Vec<u8>)> = conn
+        .prepare("SELECT segid, CAST(term AS BLOB) FROM kw_idx ORDER BY segid, term")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    rows.windows(2)
+        .filter(|w| w[0].0 == w[1].0)
+        .map(|w| (w[0].0, w[0].1.clone(), w[1].1.clone()))
+        .collect()
+}
+
+fn idx_has(conn: &Connection, piece: &[u8]) -> bool {
+    conn.prepare("SELECT CAST(term AS BLOB) FROM kw_idx")
+        .unwrap()
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .any(|t| t.unwrap().windows(piece.len()).any(|w| w == piece))
+}
+
+fn live_term(conn: &Connection, sql: &str, key: &[u8]) -> Option<Vec<u8>> {
+    conn.query_row(
+        &format!("SELECT CAST(term AS BLOB) FROM kw_instance WHERE {sql} LIMIT 1"),
+        [key],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+fn set_term(conn: &Connection, seg: i64, old: &[u8], new: &[u8]) {
+    let n = conn
+        .execute(
+            "UPDATE kw_idx SET term = ?3 WHERE segid = ?1 AND term = ?2",
+            rusqlite::params![seg, old, new],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+fn removed_word(w: &[u8]) -> rr_core::keyword::Removed {
+    rr_core::keyword::Removed {
+        words: vec![w.to_vec()],
+        grams: Vec::new(),
+    }
+}
+
+fn assert_sound_and_same(eng: &Engine, keep: &[String]) {
+    let conn = eng.store().conn();
+    conn.execute("INSERT INTO kw(kw) VALUES ('integrity-check')", [])
+        .unwrap();
+    for w in [&keep[0], &keep[2999], &keep[5999]] {
+        assert_eq!(keyword_rowids(eng, w).len(), 1, "{w}");
+    }
+}
+
+/// A separator past every live term has no live successor to move to: the table is rewritten.
+/// (Built by hand: a real delete usually frees whole leaves instead.)
+#[test]
+fn a_separator_with_no_live_successor_forces_a_rewrite() {
+    let (_dir, _models, eng, keep) = planted_store();
+    let conn = eng.store().conn();
+    let (seg, last, _) = idx_pairs(conn).pop().unwrap();
+    let planted = b"0zzzzzzzzzzzz".to_vec();
+    assert!(planted > last);
+    set_term(conn, seg, &last, &planted);
+    assert!(idx_has(conn, b"zzzzzzzzzzzz"));
+    let did = delete::scrub(conn, Some(&removed_word(b"zzzzzzzzzzzz00001"))).unwrap();
+    assert_eq!(
+        did,
+        delete::Scrubbed {
+            repaired: 0,
+            rewritten: 1
+        }
+    );
+    assert!(
+        !idx_has(conn, b"zzzzzzzzzzzz"),
+        "the planted separator stayed"
+    );
+    assert_sound_and_same(&eng, &keep);
+}
+
+/// The first live term after a separator is at or past the next separator: moving it there would
+/// break the order, so the table is rewritten.
+#[test]
+fn a_separator_whose_successor_crosses_the_next_one_forces_a_rewrite() {
+    let (_dir, _models, eng, keep) = planted_store();
+    let conn = eng.store().conn();
+    let mut done = false;
+    for (seg, prev, next) in idx_pairs(conn) {
+        if prev.len() < 2 {
+            continue; // the first row of a segment has no term
+        }
+        let next_piece = &next[1..];
+        // The largest live term below `next`, and a piece just above it (no live term starts
+        // with it, and the first live term at or after it is `next`'s or later).
+        let below: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT CAST(term AS BLOB) FROM kw_instance WHERE term < CAST(?1 AS TEXT) ORDER BY term DESC LIMIT 1",
+                [next_piece],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(below) = below else { continue };
+        let mut piece = below.clone();
+        piece.push(b'a');
+        let planted: Vec<u8> = std::iter::once(b'0').chain(piece.iter().copied()).collect();
+        if planted <= prev || planted >= next || piece.len() < 8 {
+            continue;
+        }
+        if live_term(conn, "term >= CAST(?1 AS TEXT) ORDER BY term", &piece)
+            .is_none_or(|n| !(n.as_slice() >= next_piece))
+        {
+            continue;
+        }
+        set_term(conn, seg, &prev, &planted);
+        let mut word = piece.clone();
+        word.push(b'x');
+        let did = delete::scrub(conn, Some(&removed_word(&word))).unwrap();
+        assert_eq!(
+            did,
+            delete::Scrubbed {
+                repaired: 0,
+                rewritten: 1
+            }
+        );
+        assert!(!idx_has(conn, &piece), "the planted separator stayed");
+        done = true;
+        break;
+    }
+    assert!(done, "no pair of leaves to build the case on");
+    assert_sound_and_same(&eng, &keep);
+}
+
+/// The ordinary case: the first live term after the separator is still below the next separator,
+/// so it moves in place and nothing is rewritten. The state is valid, as after a real delete of a
+/// leaf's first word: the separator of a leaf `cur` is replaced by the previous leaf's last term
+/// plus a letter (above every live term before it, below the leaf's first term `f`), so the first
+/// live term after it is `f` itself.
+#[test]
+fn a_separator_with_a_live_successor_is_moved_in_place() {
+    let (_dir, _models, eng, keep) = planted_store();
+    let conn = eng.store().conn();
+    let rows: Vec<(i64, Vec<u8>)> = conn
+        .prepare("SELECT segid, CAST(term AS BLOB) FROM kw_idx ORDER BY segid, term")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut done = false;
+    for w in rows.windows(3) {
+        let ((s0, prev), (s1, cur), (s2, next)) = (&w[0], &w[1], &w[2]);
+        if s0 != s1 || s1 != s2 || prev.len() < 2 || cur.len() < 2 {
+            continue;
+        }
+        let Some(last_before) = live_term(
+            conn,
+            "term < CAST(?1 AS TEXT) ORDER BY term DESC",
+            &cur[1..],
+        ) else {
+            continue;
+        };
+        let mut piece = last_before.clone();
+        piece.push(b'a');
+        let planted: Vec<u8> = std::iter::once(b'0').chain(piece.iter().copied()).collect();
+        let Some(f) = live_term(conn, "term >= CAST(?1 AS TEXT) ORDER BY term", &piece) else {
+            continue;
+        };
+        let new: Vec<u8> = std::iter::once(b'0').chain(f.iter().copied()).collect();
+        if planted <= *prev
+            || planted >= *cur
+            || piece.len() < 8
+            || new >= *next
+            || !f.starts_with(&cur[1..])
+        {
+            continue;
+        }
+        set_term(conn, *s1, cur, &planted);
+        let mut word = piece.clone();
+        word.push(b'x');
+        let did = delete::scrub(conn, Some(&removed_word(&word))).unwrap();
+        assert_eq!(
+            did,
+            delete::Scrubbed {
+                repaired: 1,
+                rewritten: 0
+            }
+        );
+        assert!(!idx_has(conn, &piece), "the planted separator stayed");
+        done = true;
+        break;
+    }
+    assert!(done, "no leaf to build the case on");
+    assert_sound_and_same(&eng, &keep);
 }
 
 /// Whether any window occurs in any store file: one hash set of each file's 8-byte windows, so a
