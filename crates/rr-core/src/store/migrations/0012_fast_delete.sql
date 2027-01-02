@@ -10,11 +10,14 @@ CREATE INDEX chunk_span_last ON chunk(span_last);
 -- rebuilds from the stored text.
 --
 -- The new tables start empty: every chunk that was indexed, or waiting to be, is queued again.
+-- Queued `unindex` jobs are kept (see below).
 CREATE TEMP TABLE reindex AS
     SELECT DISTINCT c.rowid AS chunk FROM chunk c
     WHERE c.rowid IN (SELECT rowid FROM kw_doc)
        OR c.rowid IN (SELECT target_id FROM job WHERE kind = 'index');
-DELETE FROM job WHERE kind IN ('index', 'unindex');
+-- `unindex` jobs stay: the engine's handler also removes the chunk's vector, and the keyword
+-- part returns false for a chunk that is not indexed (the new tables start empty).
+DELETE FROM job WHERE kind = 'index';
 DROP TABLE kw_instance;
 DROP TABLE kw;
 DROP TABLE kw_code;

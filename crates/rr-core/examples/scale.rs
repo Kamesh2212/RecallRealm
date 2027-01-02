@@ -638,10 +638,15 @@ pub fn deletes(
     };
     let mut delete_ms = Vec::new();
     let mut after_search_ms = Vec::new();
+    let (mut repaired_deletes, mut rewritten_deletes) = (0usize, 0usize);
     for (i, (ns, id)) in victims.iter().enumerate() {
+        let before = rr_core::store::delete::counters();
         let start = Instant::now();
         eng.delete(ns, id)?;
         delete_ms.push(start.elapsed().as_secs_f64() * 1e3);
+        let after = rr_core::store::delete::counters();
+        repaired_deletes += usize::from(after.0 > before.0);
+        rewritten_deletes += usize::from(after.1 > before.1);
         if i == 0 {
             for (own, text) in &queries {
                 let start = Instant::now();
@@ -666,6 +671,9 @@ pub fn deletes(
         "deletes": delete_ms.len(),
         "delete_ms": spread(delete_ms.clone()),
         "delete_ms_all": delete_ms,
+        "deletes_with_a_separator_repaired": repaired_deletes,
+        "deletes_with_a_table_rewritten": rewritten_deletes,
+        "separators_repaired": rr_core::store::delete::counters().0,
         "largest_source_bytes": largest.0,
         "delete_largest_ms": largest_ms,
         "search_after_first_delete_ms": spread(after_search_ms),

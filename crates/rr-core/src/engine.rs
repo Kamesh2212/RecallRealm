@@ -1533,13 +1533,13 @@ impl Engine {
         Namespace::new(namespace)?;
         let d = delete::delete_source(self.store.conn(), namespace, source)?;
         if d.found || !d.chunks.is_empty() {
-            self.finish_removals(Some(&d.words))?;
+            self.finish_removals(Some(&d.removed))?;
         }
         Ok(d.found)
     }
 
     /// Purges the vectors of deleted chunks from every vector file (erasing them), then scrubs the database files.
-    fn finish_removals(&self, words: Option<&[String]>) -> Result<()> {
+    fn finish_removals(&self, removed: Option<&keyword::Removed>) -> Result<()> {
         let conn = self.store.conn();
         let pending = delete::pending(conn)?;
         if !pending.is_empty() {
@@ -1559,9 +1559,14 @@ impl Engine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .release_postings();
             postings::remove(conn, &self.dir)?;
-            delete::clear_pending(conn, &pending)?;
         }
-        delete::scrub(conn, words)
+        // Scrub before the removal is recorded as done: a crash in between is finished at open.
+        delete::scrub(conn, removed)?;
+        if !pending.is_empty() {
+            delete::clear_pending(conn, &pending)?;
+            delete::checkpoint(conn)?;
+        }
+        Ok(())
     }
 
     /// Closes the engine and releases the store lock. Dropping it does the same.

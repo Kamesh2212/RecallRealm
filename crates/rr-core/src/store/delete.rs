@@ -11,12 +11,14 @@
 //! `secure_delete` zeroes the pages the delete frees and FTS5 `secure-delete` the postings it
 //! removes.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::ingest::JOB_UNINDEX;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::keyword;
 use crate::vectors;
 
@@ -27,15 +29,15 @@ pub struct Deleted {
     pub found: bool,
     /// Rowids of the chunks removed, plus those of replaced chunks whose removal was still queued.
     pub chunks: Vec<i64>,
-    /// The words of 8 bytes or more taken out of the keyword index; [`scrub`] checks them.
-    pub words: Vec<String>,
+    /// What was taken out of the keyword tables that [`scrub`] checks.
+    pub removed: keyword::Removed,
 }
 
 /// Deletes every version of source `identity` in `namespace`. Run [`finish`] with the result.
 pub fn delete_source(conn: &Connection, namespace: &str, identity: &str) -> Result<Deleted> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut chunks: Vec<i64> = Vec::new();
-    let mut words: Vec<String> = Vec::new();
+    let mut removed = keyword::Removed::default();
 
     // Replaced chunks the append path already deleted but whose `unindex` job has not run can
     // no longer be traced to a source: flush them all first.
@@ -45,7 +47,7 @@ pub fn delete_source(conn: &Connection, namespace: &str, identity: &str) -> Resu
             .collect::<rusqlite::Result<_>>()?
     };
     for &rowid in &queued {
-        keyword::unindex_chunk_words(&tx, rowid, &mut words)?;
+        keyword::unindex_chunk_words(&tx, rowid, &mut removed)?;
     }
     tx.execute("DELETE FROM job WHERE kind = ?1", [JOB_UNINDEX])?;
     tx.execute("DELETE FROM chunk_unindex", [])?;
@@ -63,7 +65,7 @@ pub fn delete_source(conn: &Connection, namespace: &str, identity: &str) -> Resu
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for &rowid in &rows {
-            keyword::unindex_chunk_words(&tx, rowid, &mut words)?;
+            keyword::unindex_chunk_words(&tx, rowid, &mut removed)?;
             // At-least-once handlers tolerate a missing target, but a job nobody needs is noise.
             tx.execute("DELETE FROM job WHERE target_id = ?1", [rowid])?;
         }
@@ -95,12 +97,11 @@ pub fn delete_source(conn: &Connection, namespace: &str, identity: &str) -> Resu
         }
     }
     tx.commit()?;
-    words.sort_unstable();
-    words.dedup();
+    removed.tidy();
     Ok(Deleted {
         found,
         chunks,
-        words,
+        removed,
     })
 }
 
@@ -172,64 +173,183 @@ pub fn purge_vectors(conn: &Connection, dir: &Path, skip: &[&Path], chunks: &[i6
     Ok(())
 }
 
-/// Truncates the WAL, so the deleted text is gone from the files. The keyword tables use FTS5
-/// `secure-delete`, which zeroes the postings of a deleted row in place, so no `optimize` is
-/// needed. One trace can stay: the b-tree index `kw_idx` keeps the shortest prefix that tells a
-/// leaf's first word from the last of the leaf before it, and a deleted word can be the source of
-/// a long one. If a piece of 8 bytes or more of a deleted word in `words` is in `kw_idx` and no
-/// live word starts with it, the index is rewritten (`optimize`). With `words` `None` (a
-/// deletion a crash cut short: the words are unknown) it is always rewritten.
-pub fn scrub(conn: &Connection, words: Option<&[String]>) -> Result<()> {
-    if separator_leaks(conn, words)? {
-        conn.execute("INSERT INTO kw(kw) VALUES ('optimize')", [])?;
-    }
+/// Separators repaired in place and keyword tables rewritten by [`scrub`], since the process began.
+static REPAIRED: AtomicU64 = AtomicU64::new(0);
+static REWRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// `(separators repaired, tables rewritten)` by every [`scrub`] of this process. For measuring.
+#[doc(hidden)]
+pub fn counters() -> (u64, u64) {
+    (
+        REPAIRED.load(Ordering::Relaxed),
+        REWRITTEN.load(Ordering::Relaxed),
+    )
+}
+
+/// Removes the last trace of the deleted keyword text, then truncates the WAL.
+///
+/// The keyword tables use FTS5 `secure-delete`, which zeroes the postings of a deleted row in
+/// place. What stays is in the b-tree index of each table (`kw_idx`, `kw_code_idx`): a leaf's
+/// first term is kept as the shortest prefix that tells it from the last term of the leaf before,
+/// and a deleted word can be the source of a long one. For each piece of 8 bytes or more of what
+/// `removed` lists that is still there and that no live term starts with, the separator is moved
+/// in place to the first live term after it (valid: no live term lies between). If there is none,
+/// or it would cross the next separator, the table is rewritten (`optimize` of two segments: a
+/// one-segment index is left alone by `optimize`). With `removed` `None` (a deletion a crash cut
+/// short: what was removed is unknown) both tables are rewritten. Everything runs in one
+/// transaction before the checkpoint; a piece that is still there afterwards is an error.
+pub fn scrub(conn: &Connection, removed: Option<&keyword::Removed>) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.rr_kw_v USING fts5vocab(main, kw, row);
+         CREATE VIRTUAL TABLE IF NOT EXISTS temp.rr_code_v USING fts5vocab(main, kw_code, row);",
+    )?;
+    let kw = removed.map(|r| r.words.as_slice());
+    let code = removed.map(|r| r.grams.as_slice());
+    let done = repair(&tx, "kw", "kw_idx", "rr_kw_v", kw)
+        .and_then(|()| repair(&tx, "kw_code", "kw_code_idx", "rr_code_v", code));
+    tx.execute_batch("DROP TABLE IF EXISTS temp.rr_kw_v; DROP TABLE IF EXISTS temp.rr_code_v;")?;
+    done?;
+    tx.commit()?;
+    checkpoint(conn)
+}
+
+/// Truncates the WAL.
+pub fn checkpoint(conn: &Connection) -> Result<()> {
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     Ok(())
 }
 
-/// Whether `kw_idx` holds a piece (8 bytes or more) of a deleted word that no live word starts with.
-fn separator_leaks(conn: &Connection, words: Option<&[String]>) -> Result<bool> {
-    let Some(words) = words else {
-        return Ok(true);
+/// A separator row that keeps a piece of a deleted term: `(segid, term with its leading 0)`.
+type Leak = (i64, Vec<u8>);
+
+fn repair(
+    tx: &Connection,
+    table: &str,
+    idx: &str,
+    vocab: &str,
+    pieces: Option<&[Vec<u8>]>,
+) -> Result<()> {
+    let Some(pieces) = pieces else {
+        return rewrite(tx, table);
     };
-    if words.is_empty() {
-        return Ok(false);
+    if pieces.is_empty() {
+        return Ok(());
     }
-    let segids: Vec<i64> = conn
-        .prepare("SELECT DISTINCT segid FROM kw_idx")?
+    let leaks = find_leaks(tx, idx, vocab, pieces)?;
+    let mut need_rewrite = false;
+    for (seg, term) in &leaks {
+        if !move_separator(tx, idx, vocab, *seg, term)? {
+            need_rewrite = true;
+        }
+    }
+    if need_rewrite {
+        rewrite(tx, table)?;
+    }
+    if !leaks.is_empty() && !find_leaks(tx, idx, vocab, pieces)?.is_empty() {
+        return Err(Error::Corrupt(format!(
+            "{table}: a separator of deleted text is still in {idx}"
+        )));
+    }
+    Ok(())
+}
+
+/// The index rows that keep a piece of 8 bytes or more of a term in `pieces` that no live term
+/// starts with.
+fn find_leaks(
+    tx: &Connection,
+    idx: &str,
+    vocab: &str,
+    pieces: &[Vec<u8>],
+) -> Result<BTreeSet<Leak>> {
+    let segids: Vec<i64> = tx
+        .prepare(&format!("SELECT DISTINCT segid FROM {idx}"))?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut idx =
-        conn.prepare("SELECT term FROM kw_idx WHERE segid = ?1 AND term >= ?2 AND term <= ?3")?;
-    let mut live =
-        conn.prepare("SELECT 1 FROM kw_instance WHERE term >= ?1 AND term < ?2 LIMIT 1")?;
-    for w in words {
-        let b = w.as_bytes();
+    let mut rows = tx.prepare(&format!(
+        "SELECT CAST(term AS BLOB) FROM {idx} WHERE segid = ?1 AND term >= ?2 AND term <= ?3"
+    ))?;
+    let mut live = tx.prepare(&format!(
+        "SELECT CAST(term AS BLOB) FROM {vocab} WHERE term >= CAST(?1 AS TEXT) ORDER BY term LIMIT 1"
+    ))?;
+    let mut out = BTreeSet::new();
+    for w in pieces.iter().filter(|w| w.len() >= 8) {
         // Index terms carry a leading `0`: the main index, as opposed to a prefix index.
         let lo: Vec<u8> = std::iter::once(b'0')
-            .chain(b[..8].iter().copied())
+            .chain(w[..8].iter().copied())
             .collect();
-        let hi: Vec<u8> = std::iter::once(b'0').chain(b.iter().copied()).collect();
+        let hi: Vec<u8> = std::iter::once(b'0').chain(w.iter().copied()).collect();
         for &seg in &segids {
-            let terms: Vec<Vec<u8>> = idx
+            let terms: Vec<Vec<u8>> = rows
                 .query_map(params![seg, lo, hi], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             for term in terms {
                 let piece = &term[1..];
-                if !b.starts_with(piece) {
+                if !w.starts_with(piece) {
                     continue;
                 }
-                let piece = String::from_utf8_lossy(piece).into_owned();
-                let upper = format!("{piece}\u{10FFFF}");
-                if live
-                    .query_row(params![piece, upper], |_| Ok(()))
-                    .optional()?
-                    .is_none()
-                {
-                    return Ok(true);
+                let next: Option<Vec<u8>> = live.query_row([piece], |r| r.get(0)).optional()?;
+                if !next.is_some_and(|n| n.starts_with(piece)) {
+                    out.insert((seg, term));
                 }
             }
         }
     }
-    Ok(false)
+    Ok(out)
+}
+
+/// Replaces the separator `term` of segment `seg` by the first live term at or after it, if that
+/// stays between the row's neighbours. Returns whether it did.
+fn move_separator(tx: &Connection, idx: &str, vocab: &str, seg: i64, term: &[u8]) -> Result<bool> {
+    let first: Option<Vec<u8>> = tx
+        .query_row(
+            &format!(
+                "SELECT CAST(term AS BLOB) FROM {vocab} WHERE term >= CAST(?1 AS TEXT) ORDER BY term LIMIT 1"
+            ),
+            [&term[1..]],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(first) = first else {
+        return Ok(false);
+    };
+    let new: Vec<u8> = std::iter::once(b'0').chain(first).collect();
+    let next: Option<Vec<u8>> = tx
+        .query_row(
+            &format!(
+                "SELECT CAST(term AS BLOB) FROM {idx} WHERE segid = ?1 AND term > ?2 ORDER BY term LIMIT 1"
+            ),
+            params![seg, term],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if new.as_slice() <= term || next.is_some_and(|n| new >= n) {
+        return Ok(false);
+    }
+    let n = tx.execute(
+        &format!("UPDATE {idx} SET term = ?3 WHERE segid = ?1 AND term = ?2"),
+        params![seg, term, new],
+    )?;
+    REPAIRED.fetch_add(n as u64, Ordering::Relaxed);
+    Ok(n == 1)
+}
+
+/// Rewrites every segment of `table`: a dummy row makes a second segment, so `optimize` (which
+/// leaves an index of one segment alone) merges and rewrites all of it; the row is then deleted.
+fn rewrite(tx: &Connection, table: &str) -> Result<()> {
+    const DUMMY: i64 = 1 << 62; // no chunk rowid is this large
+    tx.execute(
+        &format!("INSERT INTO {table}(rowid, body) VALUES (?1, 'aaa')"),
+        [DUMMY],
+    )?;
+    tx.execute(
+        &format!("INSERT INTO {table}({table}) VALUES ('optimize')"),
+        [],
+    )?;
+    tx.execute(
+        &format!("INSERT INTO {table}({table}, rowid, body) VALUES ('delete', ?1, 'aaa')"),
+        [DUMMY],
+    )?;
+    REWRITTEN.fetch_add(1, Ordering::Relaxed);
+    Ok(())
 }

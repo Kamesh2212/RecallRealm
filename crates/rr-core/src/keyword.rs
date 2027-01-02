@@ -177,12 +177,32 @@ pub fn index_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
 /// indexed. Fails, and deletes nothing, if the text no longer yields the indexed token count:
 /// a delete with other tokens would corrupt the index.
 pub fn unindex_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
-    unindex_chunk_words(conn, rowid, &mut Vec::new())
+    unindex_chunk_words(conn, rowid, &mut Removed::default())
 }
 
-/// [`unindex_chunk`], also appending to `long` the words of 8 bytes or more it removed (see
-/// `store::delete::scrub`).
-pub fn unindex_chunk_words(conn: &Connection, rowid: i64, long: &mut Vec<String>) -> Result<bool> {
+/// What an unindex took out of the keyword tables that is 8 bytes or more: `store::delete::scrub`
+/// checks that no piece of it is left in the b-tree index of either table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Removed {
+    /// Words removed from `kw`.
+    pub words: Vec<Vec<u8>>,
+    /// Trigram terms removed from `kw_code`, as FTS5 folds them (non-ASCII text only: an ASCII
+    /// trigram is 3 bytes).
+    pub grams: Vec<Vec<u8>>,
+}
+
+impl Removed {
+    /// Sorts and de-duplicates.
+    pub fn tidy(&mut self) {
+        for v in [&mut self.words, &mut self.grams] {
+            v.sort_unstable();
+            v.dedup();
+        }
+    }
+}
+
+/// [`unindex_chunk`], also recording in `removed` what it took out (see [`Removed`]).
+pub fn unindex_chunk_words(conn: &Connection, rowid: i64, removed: &mut Removed) -> Result<bool> {
     let row: Option<(String, i64, i64)> = conn
         .query_row(
             "SELECT namespace, len, len_content FROM kw_doc WHERE rowid = ?1",
@@ -205,10 +225,17 @@ pub fn unindex_chunk_words(conn: &Connection, rowid: i64, long: &mut Vec<String>
     }
     conn.prepare_cached("INSERT INTO kw(kw, rowid, body) VALUES ('delete', ?1, ?2)")?
         .execute(params![rowid, toks.join(" ")])?;
-    long.extend(toks.into_iter().filter(|w| w.len() >= 8));
+    removed.words.extend(
+        toks.into_iter()
+            .filter(|w| w.len() >= 8)
+            .map(String::into_bytes),
+    );
     if p.kind == "code" {
         conn.prepare_cached("INSERT INTO kw_code(kw_code, rowid, body) VALUES ('delete', ?1, ?2)")?
             .execute(params![rowid, text])?;
+        if !text.is_ascii() {
+            removed.grams.extend(trigram_terms(conn, &text)?);
+        }
     }
     conn.prepare_cached("DELETE FROM kw_doc WHERE rowid = ?1")?
         .execute([rowid])?;
@@ -223,6 +250,27 @@ pub fn unindex_chunk_words(conn: &Connection, rowid: i64, long: &mut Vec<String>
         .execute([])?;
     forget_range(conn, rowid)?;
     Ok(true)
+}
+
+/// The trigram terms of 8 bytes or more of `text`, as FTS5's tokenizer folds them: a scratch
+/// table in the connection's temp schema is asked, so the engine does not copy the folding rules.
+fn trigram_terms(conn: &Connection, text: &str) -> Result<Vec<Vec<u8>>> {
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE temp.rr_tg USING fts5(body, content = '', tokenize = 'trigram');
+         CREATE VIRTUAL TABLE temp.rr_tgv USING fts5vocab(temp, rr_tg, row);",
+    )?;
+    let out = (|| -> Result<Vec<Vec<u8>>> {
+        conn.execute("INSERT INTO temp.rr_tg(rowid, body) VALUES (1, ?1)", [text])?;
+        let v = conn
+            .prepare(
+                "SELECT CAST(term AS BLOB) FROM temp.rr_tgv WHERE length(CAST(term AS BLOB)) >= 8",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    })();
+    conn.execute_batch("DROP TABLE temp.rr_tgv; DROP TABLE temp.rr_tg;")?;
+    out
 }
 
 /// Drops the remembered text range of a replaced chunk.
