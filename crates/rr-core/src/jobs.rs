@@ -132,6 +132,22 @@ fn placeholders(n: usize, from: usize) -> String {
         .join(",")
 }
 
+/// The query of [`claim`]. `NOT INDEXED` walks the table in id order and stops after the batch:
+/// with an index on `state` SQLite plans a multi-index OR plus a sort, which reads every pending
+/// job for each claim (about 1 s per claim at 1M pending jobs).
+pub(crate) fn claim_sql(k: &str) -> String {
+    format!(
+        "SELECT id, kind, target_id, attempts FROM job j NOT INDEXED
+         WHERE kind IN ({k})
+           AND (state = 'pending' AND not_before <= ?1 OR state = 'running' AND lease_until < ?1)
+           AND NOT EXISTS (
+               SELECT 1 FROM job e
+               WHERE e.target_id = j.target_id AND e.id < j.id AND e.kind IN ({k})
+                 AND e.state IN ('pending', 'running'))
+         ORDER BY id LIMIT ?2"
+    )
+}
+
 /// Claims up to [`Policy::batch`] runnable jobs of the given kinds for `worker` at time `now`
 /// (unix ms), oldest first.
 pub fn claim(
@@ -158,16 +174,7 @@ pub fn claim(
                 .chain(kinds.iter().map(|s| rusqlite::types::Value::from(s.to_string()))),
         ),
     )?;
-    let sql = format!(
-        "SELECT id, kind, target_id, attempts FROM job j
-         WHERE kind IN ({k})
-           AND (state = 'pending' AND not_before <= ?1 OR state = 'running' AND lease_until < ?1)
-           AND NOT EXISTS (
-               SELECT 1 FROM job e
-               WHERE e.target_id = j.target_id AND e.id < j.id AND e.kind IN ({k})
-                 AND e.state IN ('pending', 'running'))
-         ORDER BY id LIMIT ?2"
-    );
+    let sql = claim_sql(&k);
     let mut jobs: Vec<Job> = tx
         .prepare(&sql)?
         .query_map(
@@ -402,5 +409,38 @@ impl Pool {
             total += s;
         }
         Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claim_sql;
+    use crate::store::Store;
+
+    /// The claim reads jobs in id order and stops at the batch: no sort and no multi-index OR on
+    /// `job j` (those read every pending job per claim).
+    #[test]
+    fn claim_walks_jobs_in_id_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("m.db")).unwrap();
+        let sql = claim_sql("?3, ?4");
+        let plan: Vec<String> = store
+            .conn()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(rusqlite::params![0, 64, "a", "b"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("SCAN j"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        assert!(!plan.contains("MULTI-INDEX OR"), "{plan}");
+        assert!(
+            plan.contains("job_target"),
+            "per-target check lost its index: {plan}"
+        );
     }
 }
