@@ -251,9 +251,10 @@ Warm p95 of the `bm25` stage (ms), and total search p95:
 - **Parity.** `postings_match_fts_after_random_changes` (random adds, rewrites, deletes,
   `run_jobs`, reopen, 3 namespaces, stop words on and off, filters that reject most chunks, ties
   at the k-th place) compares rowids and `f64::to_bits` with the FTS5 path. `postings_match_fts_on_locomo` (ignored,
-  needs `RR_LOCOMO`): all 1,986 LoCoMo questions, 0 differ. The old Python-recipe test
-  `recipe_parity_on_locomo` cannot run in this checkout (`bench/scripts/bm25_rank.py` is gone);
-  the end-to-end rrbench dev-split comparison was not re-run.
+  needs `RR_LOCOMO`): all 1,986 LoCoMo questions, 0 differ. The Python-recipe test
+  `recipe_parity_on_locomo` (ignored; needs `RR_LOCOMO`, `RR_PY`, `RR_BENCH`) was wrongly noted here as
+  unable to run: `bench/scripts/bm25_rank.py` is in the checkout. It ran in part F, see below. The
+  end-to-end rrbench dev-split comparison was not re-run.
 
 ### Faster ingest: embedding batches (#29 part C)
 
@@ -428,8 +429,9 @@ then zero), and a scrub that runs `optimize` only when a separator of a deleted 
 - **Ingest (AC5).** corpus-10k, 12,187 chunks, real model, 2 alternating runs each: 49.65 and 50.07
   chunks/s before, 49.65 and 49.67 after. Synchronous ingest of a small note while the corpus's jobs are
   queued, p95 of 200: 0.31 and 0.26 ms before, 0.26 and 0.37 ms after (noise at this size).
-- **Parity (AC3).** `recipe_parity_on_locomo` (the Python recipe's BM25 against the engine: all LoCoMo
-  questions) and `postings_match_fts_on_locomo` pass. `churn_keeps_the_index_sound_and_equal_to_a_fresh_one`
+- **Parity (AC3).** Both LoCoMo tests ran on the final build (commands in PR 75): `postings_match_fts_on_locomo`
+  1,986 queries, 0 differ; `recipe_parity_on_locomo` 1,986 queries, top-1 agreement 1.0000, top-10 overlap
+  1.0000, max |score diff| 7.11e-15. `churn_keeps_the_index_sound_and_equal_to_a_fresh_one`
   checks `integrity-check` and postings equal to a fresh index after random adds, appends, rewrites,
   deletes and code sources.
 - **Machine.** CPU load before each run 3-41% (other programs were running); medians of alternating runs.
