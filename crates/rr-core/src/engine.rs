@@ -1527,7 +1527,7 @@ impl Engine {
 
     /// Deletes a source and everything derived from it: every version, its text, spans, chunks,
     /// redactions, keyword-index entries and vectors (`store::delete`). Returns whether the
-    /// source existed. The vector files are rewritten without the deleted vectors, with or without
+    /// source existed. The deleted vectors are erased from the vector files, with or without
     /// a configured embedder.
     pub fn delete(&mut self, namespace: &str, source: &str) -> Result<bool> {
         Namespace::new(namespace)?;
@@ -1538,8 +1538,7 @@ impl Engine {
         Ok(d.found)
     }
 
-    /// Purges the vectors of deleted chunks from every vector file (rewriting them without any
-    /// trace of the chunks), then scrubs the database files.
+    /// Purges the vectors of deleted chunks from every vector file (erasing them), then scrubs the database files.
     fn finish_removals(&self, words: Option<&[String]>) -> Result<()> {
         let conn = self.store.conn();
         let pending = delete::pending(conn)?;

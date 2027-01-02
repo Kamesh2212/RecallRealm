@@ -423,8 +423,8 @@ impl Vectors {
         Ok(n)
     }
 
-    /// Like [`Vectors::remove`], and rewrites the vector file without any trace of the removed
-    /// (or any earlier) vectors, for deletion.
+    /// Like [`Vectors::remove`], and erases the removed (and any earlier, replaced or removed)
+    /// vectors from the vector file in place, for deletion.
     pub fn purge(&mut self, conn: &Connection, rowids: &[i64]) -> Result<usize> {
         let n = self.file.purge(rowids)?;
         // The index keeps the codes of removed vectors in its buffer: it goes, and is rebuilt
