@@ -32,6 +32,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0009_embedder_state.sql"),
     include_str!("migrations/0010_chunk_filter.sql"),
     include_str!("migrations/0011_keyword_postings.sql"),
+    include_str!("migrations/0012_fast_delete.sql"),
 ];
 
 /// The schema version this engine writes.

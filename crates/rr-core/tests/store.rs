@@ -185,3 +185,37 @@ fn doctor_notes_an_index_that_is_behind() {
         ["index fts is 1 chunks behind; it will catch up"]
     );
 }
+
+/// Deleting a span checks the chunks that reference it: both foreign keys must be indexed, or the
+/// check scans all of `chunk` once per deleted span (#29 part F).
+#[test]
+fn span_foreign_keys_are_indexed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("memory.db")).unwrap();
+    for col in ["span_first", "span_last"] {
+        let plan: Vec<String> = store
+            .conn()
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM chunk WHERE {col} = ?1"
+            ))
+            .unwrap()
+            .query_map([1], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().all(|p| !p.contains("SCAN chunk"))
+                && plan.iter().any(|p| p.contains("INDEX")),
+            "{col}: {plan:?}"
+        );
+    }
+    let plan: Vec<String> = store
+        .conn()
+        .prepare("EXPLAIN QUERY PLAN DELETE FROM span WHERE source_id = ?1")
+        .unwrap()
+        .query_map([1], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(plan.iter().all(|p| !p.contains("SCAN chunk")), "{plan:?}");
+}
