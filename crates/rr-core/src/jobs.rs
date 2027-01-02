@@ -135,6 +135,10 @@ fn placeholders(n: usize, from: usize) -> String {
 /// The query of [`claim`]. `NOT INDEXED` walks the table in id order and stops after the batch:
 /// with an index on `state` SQLite plans a multi-index OR plus a sort, which reads every pending
 /// job for each claim (about 1 s per claim at 1M pending jobs).
+///
+/// The walk is in id order, so jobs it cannot take (another kind, backed off) cost about 30 ms per
+/// 1M skipped. Anyone adding a job kind that is claimed separately should add an index on
+/// `job(kind, id)`.
 pub(crate) fn claim_sql(k: &str) -> String {
     format!(
         "SELECT id, kind, target_id, attempts FROM job j NOT INDEXED
