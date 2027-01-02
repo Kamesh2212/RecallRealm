@@ -299,6 +299,19 @@ fn ingest_throughput(store: &Path, corpus: &Path, config: Config) -> Result<Valu
     let mut eng = Engine::open(store, config)?;
     let sources = ingest_corpus(&mut eng, corpus)?;
     let ingest_s = start.elapsed().as_secs_f64();
+    // Synchronous ingest of small notes while the corpus's jobs are still queued (#29 F: AC5).
+    let mut note_ms = Vec::new();
+    for i in 0..200 {
+        let doc = Document {
+            id: format!("scale-note-{i}"),
+            text: format!("Note {i}: the deploy window moved to Thursday afternoon."),
+            ..Default::default()
+        };
+        let s = Instant::now();
+        eng.ingest("ns-0", std::slice::from_ref(&doc))?;
+        note_ms.push(s.elapsed().as_secs_f64() * 1e3);
+    }
+    let start = Instant::now() - std::time::Duration::from_secs_f64(ingest_s);
     while eng.run_jobs()?.done > 0 {}
     let total_s = start.elapsed().as_secs_f64();
     let chunks = count(&eng, "chunk")?;
@@ -306,6 +319,7 @@ fn ingest_throughput(store: &Path, corpus: &Path, config: Config) -> Result<Valu
         "sources": sources,
         "chunks": chunks,
         "ingest_s": ingest_s,
+        "ingest_note_ms": spread(note_ms),
         "total_s": total_s,
         "chunks_per_s": chunks as f64 / total_s,
     }))

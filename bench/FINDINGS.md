@@ -156,7 +156,8 @@ with no filter, so it searches more than RecallRealm does.
 | Peak RSS of the search process | 191 MiB | 387 MiB | 2,504 MiB |
 | Store on disk | 21 MB | 271 MB | 2.68 GB |
 | HNSW index rebuild | no index (below `hnsw_min`) | 2.4 s | 131 s |
-| Delete one source, p50 / p95 (5 deletes) | 144 / 304 ms | 849 / 973 ms | 18.9 / 29.3 s |
+| Delete one source, p50 / p95 (5 deletes; before part F) | 144 / 304 ms | 849 / 973 ms | 18.9 / 29.3 s |
+| Delete one source, p50 / p95 (30 deletes, after part F) | 26 / 65 ms | 49 / 85 ms | 53 / 215 ms (one of 30 takes 6.6 s, see part F) |
 | Synchronous `ingest` of one small document, p50 / p95 | 0.47 / 0.65 ms | 0.17 / 0.25 ms | 1.3 / 2.1 ms |
 | MemPalace store on disk | 103 MB | 1,025 MB | not run |
 | MemPalace rebuild (`repair`) | 555 s | 5,606 s | not run |
@@ -389,6 +390,46 @@ looks like the machine's own speed state; the cause was not established. The var
 cannot be ranked, and how much of the gap to the control is the engine's remains open.
 Onnxruntime versions were not swapped.
 
+### Fast delete (#29 part F)
+
+`Engine::delete` cost 11-15 s at 1M. Causes, by step (timed copy of `main`, 3 deletes): FTS5 `optimize`
+of `kw` 8.3-8.8 s (rewrites the whole index), `Vectors::purge` 2.7-4.1 s (rewrites the whole `.rrv`),
+the `delete_source` transaction 0.3-2.3 s (deleting a `span` scanned all of `chunk`). Fixes:
+migration 0012 (two indexes on `chunk(span_first)`, `chunk(span_last)`; `kw` and `kw_code` as plain
+contentless tables with FTS5 `secure-delete`), an in-place erase of vector records (kind byte 4,
+then zero), and a scrub that runs `optimize` only when a separator of a deleted word could stay
+(ADR-0004, ADR-0012). Medians of 3 (100k) and 2 (1M) alternating runs of `scale delete`, 30 deletes
+of `ns-0` sources on a copy of the store, old build (`main`) vs new:
+
+| | 100k old | 100k new | 1M old | 1M new |
+|---|---|---|---|---|
+| delete p50 | 1,091 ms | 49 ms | 12,875 ms | 53 ms |
+| delete p95 | 1,312 ms | 85 ms | 15,295 ms | 215 ms |
+| delete max | 1,824 ms | 140 ms | 16,046 ms | 6,634 ms |
+| largest source (143-185 KB text) | 5,549 ms | 909 ms | 118,889 ms | 255 ms |
+| search p50 / p95 after the first delete, before `run_jobs` | 20 / 33 ms | 21 / 35 ms | 77 / 203 ms | 85 / 199 ms |
+| `run_jobs` after the deletes (HNSW rebuild, postings) | 4.8 s | 4.6 s | 110 s | 111 s |
+| migration: open + `run_jobs` re-index | n/a | 1 s + 123 s | n/a | 14 s + 262 s |
+
+- **Maximum.** At 1M, the third delete of both runs (same sources) took 6-7 s: a separator of a deleted
+  word was left in `kw_idx`, so `scrub` ran `optimize` (about 7 s at 1M, as before). The other 29 were at
+  most 216 ms. One delete in 30 costs `optimize`; the next package may make it partial.
+- **Migration** queues an `index` job for every chunk and the store is searchable for keywords only as
+  `run_jobs` works through them. The job claim query read every pending job for each claim of 64 (0.8 s
+  at 1M pending jobs): the re-index was 193k of 1.19M chunks in 1 h (about 5 h in all, extrapolated), so
+  the claim walks the table in id order now (`NOT INDEXED`); 262 s after. Claim with 1M pending jobs:
+  about 800 to 105 ms (the rest is the commit); 1M backed off 298 to 260 ms; 1M pending of another kind
+  nothing claimable 0.1 to 30 ms (slower: the old plan found no job of the kind through `job_target`).
+- **Ingest (AC5).** corpus-10k, 12,187 chunks, real model, 2 alternating runs each: 49.65 and 50.07
+  chunks/s before, 49.65 and 49.67 after. Synchronous ingest of a small note while the corpus's jobs are
+  queued, p95 of 200: 0.31 and 0.26 ms before, 0.26 and 0.37 ms after (noise at this size).
+- **Parity (AC3).** `recipe_parity_on_locomo` (the Python recipe's BM25 against the engine: all LoCoMo
+  questions) and `postings_match_fts_on_locomo` pass. `churn_keeps_the_index_sound_and_equal_to_a_fresh_one`
+  checks `integrity-check` and postings equal to a fresh index after random adds, appends, rewrites,
+  deletes and code sources.
+- **Machine.** CPU load before each run 3-41% (other programs were running); medians of alternating runs.
+  The bundled SQLite 3.53.2 is needed: Python's 3.43.1 reported corruption in one secure-delete run.
+
 ### Targets missed and the stage behind each
 
 Part B's results; after part D, search p95 at 100k and 1M is met (table above).
@@ -398,6 +439,7 @@ Part B's results; after part D, search p95 at 100k and 1M is met (table above).
 | Search p95 ≤ 20 / 50 / 100 ms | 40 / 404 / 10,012 ms (worst variant) | `fuse` |
 | Search p95 ≤ 100 ms at 1M, `ns-tiny` | 162 ms before part B2; 32 ms after | `bm25` (149 ms before, 1.0 ms after) |
 | Search p95 at 100k with reranker ≤ 150 ms | 878 ms; 165 ms after part E, still missed | `rerank` (607 ms) and `fuse` (352 ms); after part E `rerank` (143 ms) |
+| Delete one source p95 ≤ 150 ms at 100k, ≤ 500 ms at 1M (architect's) | 1,312 / 15,295 ms before part F; 85 / 215 ms after, met | FTS5 `optimize`, `.rrv` rewrite, span scan |
 | Ingest throughput higher than MemPalace | 28.1 vs 45.2 chunks/s before part C; 49.1 vs 42.0 after (244 s vs 324 s), met | embedding jobs |
 
 - **Why `fuse` is slow:** it includes `Engine::sources_of` (`crates/rr-core/src/engine.rs`).
