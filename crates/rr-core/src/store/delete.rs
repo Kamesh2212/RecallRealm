@@ -6,9 +6,10 @@
 //! the keyword index, cancels their jobs and records their rowids in `pending_vector_removal`.
 //! The vector files are not part of the SQLite transaction: the caller removes the vectors
 //! afterwards and clears the table; [`pending`] lets `Engine::open` finish a removal a crash cut
-//! short. Last, [`scrub`] compacts the full-text index and truncates the WAL, so no trace of the
-//! text stays in free pages, tombstoned index leaves or the log (`secure_delete` zeroes the
-//! pages the delete frees).
+//! short. Last, [`scrub`] truncates the WAL (and rewrites the keyword index only if a separator of a
+//! deleted word could stay), so no trace of the text stays in free pages, index leaves or the log:
+//! `secure_delete` zeroes the pages the delete frees and FTS5 `secure-delete` the postings it
+//! removes.
 
 use std::path::Path;
 
@@ -26,12 +27,15 @@ pub struct Deleted {
     pub found: bool,
     /// Rowids of the chunks removed, plus those of replaced chunks whose removal was still queued.
     pub chunks: Vec<i64>,
+    /// The words of 8 bytes or more taken out of the keyword index; [`scrub`] checks them.
+    pub words: Vec<String>,
 }
 
 /// Deletes every version of source `identity` in `namespace`. Run [`finish`] with the result.
 pub fn delete_source(conn: &Connection, namespace: &str, identity: &str) -> Result<Deleted> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut chunks: Vec<i64> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
 
     // Replaced chunks the append path already deleted but whose `unindex` job has not run can
     // no longer be traced to a source: flush them all first.
@@ -41,9 +45,10 @@ pub fn delete_source(conn: &Connection, namespace: &str, identity: &str) -> Resu
             .collect::<rusqlite::Result<_>>()?
     };
     for &rowid in &queued {
-        keyword::unindex_chunk(&tx, rowid)?;
+        keyword::unindex_chunk_words(&tx, rowid, &mut words)?;
     }
     tx.execute("DELETE FROM job WHERE kind = ?1", [JOB_UNINDEX])?;
+    tx.execute("DELETE FROM chunk_unindex", [])?;
     chunks.extend(queued);
 
     let sources: Vec<i64> = {
@@ -58,7 +63,7 @@ pub fn delete_source(conn: &Connection, namespace: &str, identity: &str) -> Resu
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for &rowid in &rows {
-            keyword::unindex_chunk(&tx, rowid)?;
+            keyword::unindex_chunk_words(&tx, rowid, &mut words)?;
             // At-least-once handlers tolerate a missing target, but a job nobody needs is noise.
             tx.execute("DELETE FROM job WHERE target_id = ?1", [rowid])?;
         }
@@ -90,7 +95,13 @@ pub fn delete_source(conn: &Connection, namespace: &str, identity: &str) -> Resu
         }
     }
     tx.commit()?;
-    Ok(Deleted { found, chunks })
+    words.sort_unstable();
+    words.dedup();
+    Ok(Deleted {
+        found,
+        chunks,
+        words,
+    })
 }
 
 /// The chunks whose vectors a deletion has not removed yet.
@@ -161,11 +172,64 @@ pub fn purge_vectors(conn: &Connection, dir: &Path, skip: &[&Path], chunks: &[i6
     Ok(())
 }
 
-/// Compacts the full-text indexes (contentless-delete only tombstones a row, and a leaf page can
-/// still hold whole words) and truncates the WAL, so the deleted text is gone from the files.
-pub fn scrub(conn: &Connection) -> Result<()> {
-    conn.execute("INSERT INTO kw(kw) VALUES ('optimize')", [])?;
-    conn.execute("INSERT INTO kw_code(kw_code) VALUES ('optimize')", [])?;
+/// Truncates the WAL, so the deleted text is gone from the files. The keyword tables use FTS5
+/// `secure-delete`, which zeroes the postings of a deleted row in place, so no `optimize` is
+/// needed. One trace can stay: the b-tree index `kw_idx` keeps the shortest prefix that tells a
+/// leaf's first word from the last of the leaf before it, and a deleted word can be the source of
+/// a long one. If a piece of 8 bytes or more of a deleted word in `words` is in `kw_idx` and no
+/// live word starts with it, the index is rewritten (`optimize`). With `words` `None` (a
+/// deletion a crash cut short: the words are unknown) it is always rewritten.
+pub fn scrub(conn: &Connection, words: Option<&[String]>) -> Result<()> {
+    if separator_leaks(conn, words)? {
+        conn.execute("INSERT INTO kw(kw) VALUES ('optimize')", [])?;
+    }
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
     Ok(())
+}
+
+/// Whether `kw_idx` holds a piece (8 bytes or more) of a deleted word that no live word starts with.
+fn separator_leaks(conn: &Connection, words: Option<&[String]>) -> Result<bool> {
+    let Some(words) = words else {
+        return Ok(true);
+    };
+    if words.is_empty() {
+        return Ok(false);
+    }
+    let segids: Vec<i64> = conn
+        .prepare("SELECT DISTINCT segid FROM kw_idx")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut idx =
+        conn.prepare("SELECT term FROM kw_idx WHERE segid = ?1 AND term >= ?2 AND term <= ?3")?;
+    let mut live =
+        conn.prepare("SELECT 1 FROM kw_instance WHERE term >= ?1 AND term < ?2 LIMIT 1")?;
+    for w in words {
+        let b = w.as_bytes();
+        // Index terms carry a leading `0`: the main index, as opposed to a prefix index.
+        let lo: Vec<u8> = std::iter::once(b'0')
+            .chain(b[..8].iter().copied())
+            .collect();
+        let hi: Vec<u8> = std::iter::once(b'0').chain(b.iter().copied()).collect();
+        for &seg in &segids {
+            let terms: Vec<Vec<u8>> = idx
+                .query_map(params![seg, lo, hi], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for term in terms {
+                let piece = &term[1..];
+                if !b.starts_with(piece) {
+                    continue;
+                }
+                let piece = String::from_utf8_lossy(piece).into_owned();
+                let upper = format!("{piece}\u{10FFFF}");
+                if live
+                    .query_row(params![piece, upper], |_| Ok(()))
+                    .optional()?
+                    .is_none()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }

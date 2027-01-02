@@ -281,7 +281,12 @@ fn append<M: Measure>(
         &hashes,
         now_ms(),
     )?;
-    for &(rowid, _, _) in &stored[keep..] {
+    for &(rowid, start, end) in &stored[keep..] {
+        // The `unindex` job needs the text the chunk was indexed from: keep its range.
+        tx.execute(
+            "INSERT OR REPLACE INTO chunk_unindex(chunk, source_id, start, \"end\") VALUES (?1, ?2, ?3, ?4)",
+            params![rowid, l.id, start as i64, end as i64],
+        )?;
         tx.execute(
             "DELETE FROM job WHERE kind = ?1 AND target_id = ?2 AND state = 'pending'",
             params![JOB_INDEX, rowid],

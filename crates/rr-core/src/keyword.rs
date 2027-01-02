@@ -19,7 +19,7 @@ use unicode_normalization::char::is_combining_mark;
 
 use crate::codec::Dictionary;
 use crate::config;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::jobs::{Handler, Handlers, Job, Outcome};
 use crate::postings::{self, Reader};
 use crate::store::ingest::{JOB_INDEX, JOB_UNINDEX};
@@ -61,18 +61,82 @@ pub fn tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// Adds chunk `rowid` to the index. Returns false if the chunk no longer exists or is already
-/// indexed (a chunk's text never changes, so indexing is idempotent).
-pub fn index_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
-    let row: Option<(i64, i64, i64, String, String)> = conn
+/// Where a chunk's indexed text is stored, and what it was indexed as.
+struct Placed {
+    source: i64,
+    start: i64,
+    end: i64,
+    ns: String,
+    kind: String,
+}
+
+/// Finds chunk `rowid`: in `chunk`, or (a replaced chunk whose `unindex` has not run) in
+/// `chunk_unindex`. `None` if neither has it.
+fn place(conn: &Connection, rowid: i64) -> Result<Option<Placed>> {
+    let row = |r: &rusqlite::Row<'_>| {
+        Ok(Placed {
+            source: r.get(0)?,
+            start: r.get(1)?,
+            end: r.get(2)?,
+            ns: r.get(3)?,
+            kind: r.get(4)?,
+        })
+    };
+    let live = conn
         .query_row(
             "SELECT c.source_id, c.start, c.\"end\", s.namespace, s.kind
              FROM chunk c JOIN source s ON s.id = c.source_id WHERE c.rowid = ?1",
             [rowid],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            row,
         )
         .optional()?;
-    let Some((source, start, end, ns, kind)) = row else {
+    if live.is_some() {
+        return Ok(live);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT u.source_id, u.start, u.\"end\", s.namespace, s.kind
+             FROM chunk_unindex u JOIN source s ON s.id = u.source_id WHERE u.chunk = ?1",
+            [rowid],
+            row,
+        )
+        .optional()?)
+}
+
+/// The text a chunk is indexed from, and its tokens: one function for adding and deleting, because
+/// a delete from a plain contentless table must be given exactly what was added.
+fn indexed_text(conn: &Connection, p: &Placed) -> Result<(String, Vec<String>)> {
+    let text = text::read_range(
+        conn,
+        p.source,
+        p.start as usize,
+        p.end as usize,
+        &Dictionary::None,
+    )?;
+    let toks = tokens(&text);
+    Ok((text, toks))
+}
+
+/// Adds chunk `rowid` to the index. Returns false if the chunk no longer exists or is already
+/// indexed (a chunk's text never changes, so indexing is idempotent).
+pub fn index_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
+    let row: Option<Placed> = conn
+        .query_row(
+            "SELECT c.source_id, c.start, c.\"end\", s.namespace, s.kind
+             FROM chunk c JOIN source s ON s.id = c.source_id WHERE c.rowid = ?1",
+            [rowid],
+            |r| {
+                Ok(Placed {
+                    source: r.get(0)?,
+                    start: r.get(1)?,
+                    end: r.get(2)?,
+                    ns: r.get(3)?,
+                    kind: r.get(4)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(p) = row else {
         return Ok(false);
     };
     let indexed = conn
@@ -82,14 +146,8 @@ pub fn index_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
     if indexed {
         return Ok(false);
     }
-    let text = text::read_range(
-        conn,
-        source,
-        start as usize,
-        end as usize,
-        &Dictionary::None,
-    )?;
-    let toks = tokens(&text);
+    let (text, toks) = indexed_text(conn, &p)?;
+    let ns = &p.ns;
     let len = toks.len() as i64;
     let len_content = toks.iter().filter(|t| !is_stop(t)).count() as i64;
     conn.prepare_cached("INSERT INTO kw(rowid, body) VALUES (?1, ?2)")?
@@ -107,15 +165,24 @@ pub fn index_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
              docs = docs + 1, len = len + excluded.len, len_content = len_content + excluded.len_content",
     )?
     .execute(params![ns, len, len_content])?;
-    if kind == "code" {
+    if p.kind == "code" {
         conn.prepare_cached("INSERT INTO kw_code(rowid, body) VALUES (?1, ?2)")?
             .execute(params![rowid, text])?;
     }
     Ok(true)
 }
 
-/// Removes chunk `rowid` from the index; needs no text. Returns false if it was not indexed.
+/// Removes chunk `rowid` from the index, rebuilding what was indexed from the stored text (the
+/// chunk's, or its `chunk_unindex` range once an append replaced it). Returns false if it was not
+/// indexed. Fails, and deletes nothing, if the text no longer yields the indexed token count:
+/// a delete with other tokens would corrupt the index.
 pub fn unindex_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
+    unindex_chunk_words(conn, rowid, &mut Vec::new())
+}
+
+/// [`unindex_chunk`], also appending to `long` the words of 8 bytes or more it removed (see
+/// `store::delete::scrub`).
+pub fn unindex_chunk_words(conn: &Connection, rowid: i64, long: &mut Vec<String>) -> Result<bool> {
     let row: Option<(String, i64, i64)> = conn
         .query_row(
             "SELECT namespace, len, len_content FROM kw_doc WHERE rowid = ?1",
@@ -124,12 +191,25 @@ pub fn unindex_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
         )
         .optional()?;
     let Some((ns, len, len_content)) = row else {
+        forget_range(conn, rowid)?;
         return Ok(false);
     };
-    conn.prepare_cached("DELETE FROM kw WHERE rowid = ?1")?
-        .execute([rowid])?;
-    conn.prepare_cached("DELETE FROM kw_code WHERE rowid = ?1")?
-        .execute([rowid])?;
+    let p = place(conn, rowid)?
+        .ok_or_else(|| Error::Corrupt(format!("chunk {rowid} is indexed but its text is gone")))?;
+    let (text, toks) = indexed_text(conn, &p)?;
+    if toks.len() as i64 != len {
+        return Err(Error::Corrupt(format!(
+            "chunk {rowid}: {} tokens now, {len} indexed",
+            toks.len()
+        )));
+    }
+    conn.prepare_cached("INSERT INTO kw(kw, rowid, body) VALUES ('delete', ?1, ?2)")?
+        .execute(params![rowid, toks.join(" ")])?;
+    long.extend(toks.into_iter().filter(|w| w.len() >= 8));
+    if p.kind == "code" {
+        conn.prepare_cached("INSERT INTO kw_code(kw_code, rowid, body) VALUES ('delete', ?1, ?2)")?
+            .execute(params![rowid, text])?;
+    }
     conn.prepare_cached("DELETE FROM kw_doc WHERE rowid = ?1")?
         .execute([rowid])?;
     conn.prepare_cached(
@@ -141,7 +221,15 @@ pub fn unindex_chunk(conn: &Connection, rowid: i64) -> Result<bool> {
         .execute([&ns])?;
     conn.prepare_cached("UPDATE kw_gen SET removed = removed + 1 WHERE id = 1")?
         .execute([])?;
+    forget_range(conn, rowid)?;
     Ok(true)
+}
+
+/// Drops the remembered text range of a replaced chunk.
+fn forget_range(conn: &Connection, rowid: i64) -> Result<()> {
+    conn.prepare_cached("DELETE FROM chunk_unindex WHERE chunk = ?1")?
+        .execute([rowid])?;
+    Ok(())
 }
 
 /// An indexed chunk's namespace (0 when not indexed) and token counts.

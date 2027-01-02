@@ -656,3 +656,42 @@ fn a_delete_drops_the_postings_file_and_a_crash_before_that_is_finished_on_open(
         assert_consistent(&eng);
     });
 }
+
+/// Words that share a 12-byte prefix: the keyword index keeps the shortest prefix that tells a
+/// leaf's first word from the last of the leaf before it, so a deleted run of such words can leave
+/// a 13-byte separator that FTS5 `secure-delete` does not zero. `scrub` must catch it (#29 F).
+#[test]
+fn a_separator_of_a_deleted_word_run_does_not_survive() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = config(false, models.path());
+    c.chunking.max_chars = 600;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let make = |range: std::ops::Range<usize>| -> (String, Vec<String>) {
+        let ws: Vec<String> = range.map(|i| format!("qzjxkwvbhmpt{i:05}")).collect();
+        (ws.join(" "), ws)
+    };
+    let (keep_text, keep_words) = make(0..6000);
+    let (gone_text, gone_words) = make(6000..6400);
+    let doc = |id: &str, t: String| Document {
+        id: id.into(),
+        text: t.clone(),
+        parts: vec![t],
+        ..Default::default()
+    };
+    eng.ingest(
+        "personal",
+        &[doc("keep", keep_text), doc("gone", gone_text)],
+    )
+    .unwrap();
+    eng.run_jobs_with(&Fake).unwrap();
+    // The shared prefix is in the kept words too: scan for the windows only deleted words have.
+    let kept = windows(&keep_words);
+    let wins: BTreeSet<Vec<u8>> = windows(&gone_words).difference(&kept).cloned().collect();
+    assert!(!wins.is_empty());
+    assert!(!leaks(dir.path(), &wins).is_empty(), "scan finds nothing");
+    assert!(eng.delete("personal", "gone").unwrap());
+    assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
+    let c = eng.store().conn();
+    c.execute("INSERT INTO kw(kw) VALUES ('integrity-check')", [])
+        .unwrap();
+}

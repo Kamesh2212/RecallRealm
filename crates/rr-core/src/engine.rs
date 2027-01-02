@@ -330,7 +330,7 @@ impl Engine {
         };
         // A crash between a deletion's commit and the vector removal leaves work behind.
         if !delete::pending(engine.store.conn())?.is_empty() {
-            engine.finish_removals()?;
+            engine.finish_removals(None)?;
         }
         Ok(engine)
     }
@@ -1533,14 +1533,14 @@ impl Engine {
         Namespace::new(namespace)?;
         let d = delete::delete_source(self.store.conn(), namespace, source)?;
         if d.found || !d.chunks.is_empty() {
-            self.finish_removals()?;
+            self.finish_removals(Some(&d.words))?;
         }
         Ok(d.found)
     }
 
     /// Purges the vectors of deleted chunks from every vector file (rewriting them without any
     /// trace of the chunks), then scrubs the database files.
-    fn finish_removals(&self) -> Result<()> {
+    fn finish_removals(&self, words: Option<&[String]>) -> Result<()> {
         let conn = self.store.conn();
         let pending = delete::pending(conn)?;
         if !pending.is_empty() {
@@ -1562,7 +1562,7 @@ impl Engine {
             postings::remove(conn, &self.dir)?;
             delete::clear_pending(conn, &pending)?;
         }
-        delete::scrub(conn)
+        delete::scrub(conn, words)
     }
 
     /// Closes the engine and releases the store lock. Dropping it does the same.
