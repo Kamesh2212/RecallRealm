@@ -7,6 +7,7 @@
 //! add     1 | chunk rowid i64 | chunker tag u64 | dim × f16 | check u32
 //! remove  2 | chunk rowid i64 | check u32
 //! mark    3 | high-water rowid i64 | check u32
+//! erased  4 | zeros                                        (as long as an add)
 //! ```
 //!
 //! All integers are little-endian; a check is the start of the BLAKE3 hash of the bytes before
@@ -16,6 +17,13 @@
 //! Adding a chunk again replaces its vector, so replaying a batch is harmless. The whole file is
 //! read into memory on open: the exact search (#20) scans it, and the HNSW index (#21) builds
 //! from it.
+//!
+//! Deletion erases in place ([`VectorFile::purge`]): the kind byte of each add record becomes 4
+//! (one byte cannot tear, so the record chain stays intact at any crash), and then the rest of
+//! the record is zeroed. Replay skips an erased record without checking it, and finishes the
+//! zeroing of one a crash left half done. An older build reads kind 4 as a damaged tail and cuts
+//! the file there, so stores must not be opened with mixed builds. When erased and dead records
+//! are over a quarter of the file, it is rewritten instead.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -31,6 +39,7 @@ const HEADER: usize = 32;
 const ADD: u8 = 1;
 const REMOVE: u8 = 2;
 const MARK: u8 = 3;
+const ERASED: u8 = 4;
 /// Owner of a free slot (no chunk rowid is negative).
 pub const FREE: i64 = i64::MIN;
 /// Kind byte, rowid, check.
@@ -57,6 +66,14 @@ pub struct VectorFile {
     high_water: i64,
     /// Records in the file that are no longer live (replaced or removed), for a later compaction.
     dead: usize,
+    /// slot → file offset of the add record of the vector in it.
+    offs: Vec<usize>,
+    /// Offsets of add records that are not live (replaced or removed) and not erased yet.
+    dead_adds: Vec<usize>,
+    /// Erased records and remove records in the file: dead weight a rewrite would drop.
+    junk: usize,
+    /// Where the next record goes: the end of the file.
+    end: usize,
 }
 
 impl VectorFile {
@@ -85,6 +102,10 @@ impl VectorFile {
             free: Vec::new(),
             high_water: 0,
             dead: 0,
+            offs: Vec::new(),
+            dead_adds: Vec::new(),
+            junk: 0,
+            end: HEADER,
         };
         if bytes.len() < HEADER {
             // New, or torn while the header was written: nothing was ever recorded.
@@ -100,7 +121,9 @@ impl VectorFile {
                 vf.path.display()
             )));
         }
-        let end = vf.replay(&bytes);
+        let mut unzeroed = Vec::new();
+        let end = vf.replay(&bytes, &mut unzeroed);
+        vf.end = end;
         if end < bytes.len() {
             tracing::warn!(
                 file = %vf.path.display(),
@@ -109,6 +132,10 @@ impl VectorFile {
             );
             vf.file.set_len(end as u64)?;
             vf.file.sync_all()?;
+        }
+        if !unzeroed.is_empty() {
+            // A crash left erased records half zeroed: finish them.
+            vf.zero_bodies(&unzeroed)?;
         }
         vf.file.seek(SeekFrom::End(0))?;
         Ok(vf)
@@ -129,17 +156,26 @@ impl VectorFile {
     }
 
     /// Applies the records in `bytes`; returns where the valid part ends.
-    fn replay(&mut self, bytes: &[u8]) -> usize {
+    /// Offsets of erased records whose body is not zero yet go to `unzeroed`.
+    fn replay(&mut self, bytes: &[u8], unzeroed: &mut Vec<usize>) -> usize {
         let mut at = HEADER;
         while at < bytes.len() {
             let len = match bytes[at] {
-                ADD => self.add_len(),
+                ADD | ERASED => self.add_len(),
                 REMOVE | MARK => SHORT,
                 _ => break,
             };
             let Some(rec) = bytes.get(at..at + len) else {
                 break;
             };
+            if rec[0] == ERASED {
+                if rec[1..].iter().any(|&b| b != 0) {
+                    unzeroed.push(at);
+                }
+                self.junk += 1;
+                at += len;
+                continue;
+            }
             if rec[len - 4..] != check(&rec[..len - 4]) {
                 break;
             }
@@ -153,9 +189,12 @@ impl VectorFile {
                         .iter()
                         .map(|&b| f16::from_le_bytes(b))
                         .collect();
-                    self.put(rowid, tag, &v);
+                    self.put(rowid, tag, &v, at);
                 }
-                REMOVE => self.take(rowid),
+                REMOVE => {
+                    self.junk += 1;
+                    self.take(rowid);
+                }
                 _ => self.high_water = self.high_water.max(rowid),
             }
             at += len;
@@ -163,10 +202,11 @@ impl VectorFile {
         at
     }
 
-    fn put(&mut self, rowid: i64, tag: u64, v: &[f16]) {
+    fn put(&mut self, rowid: i64, tag: u64, v: &[f16], off: usize) {
         let slot = match self.slots.get(&rowid) {
             Some(&(_, slot)) => {
                 self.dead += 1;
+                self.dead_adds.push(self.offs[slot]);
                 slot
             }
             None => match self.free.pop() {
@@ -174,6 +214,7 @@ impl VectorFile {
                 None => {
                     self.data.extend_from_slice(v);
                     self.owner.push(rowid);
+                    self.offs.push(off);
                     self.slots.insert(rowid, (tag, self.owner.len() - 1));
                     return;
                 }
@@ -181,12 +222,15 @@ impl VectorFile {
         };
         self.data[slot * self.dim..(slot + 1) * self.dim].copy_from_slice(v);
         self.owner[slot] = rowid;
+        self.offs[slot] = off;
         self.slots.insert(rowid, (tag, slot));
     }
 
     fn take(&mut self, rowid: i64) {
         if let Some((_, slot)) = self.slots.remove(&rowid) {
             self.owner[slot] = FREE;
+            self.data[slot * self.dim..(slot + 1) * self.dim].fill(f16::ZERO);
+            self.dead_adds.push(self.offs[slot]);
             self.free.push(slot);
             self.dead += 2; // the add and the remove
         }
@@ -194,6 +238,25 @@ impl VectorFile {
 
     fn write(&mut self, buf: &[u8]) -> Result<()> {
         self.file.write_all(buf)?;
+        self.file.sync_data()?;
+        self.end += buf.len();
+        Ok(())
+    }
+
+    /// Overwrites the file at `at`, leaving the append position at the end.
+    fn write_at(&mut self, at: usize, buf: &[u8]) -> Result<()> {
+        self.file.seek(SeekFrom::Start(at as u64))?;
+        self.file.write_all(buf)?;
+        self.file.seek(SeekFrom::End(0))?;
+        Ok(())
+    }
+
+    /// Zeroes the body of the erased records at `offsets` and makes it durable.
+    fn zero_bodies(&mut self, offsets: &[usize]) -> Result<()> {
+        let zeros = vec![0u8; self.add_len() - 1];
+        for &o in offsets {
+            self.write_at(o + 1, &zeros)?;
+        }
         self.file.sync_data()?;
         Ok(())
     }
@@ -203,6 +266,7 @@ impl VectorFile {
     pub fn add(&mut self, items: &[(i64, u64, &[f32])], mark: Option<i64>) -> Result<()> {
         let mut buf = Vec::with_capacity(items.len() * self.add_len() + SHORT);
         let mut halves = Vec::with_capacity(items.len());
+        let base = self.end;
         for &(rowid, tag, v) in items {
             if v.len() != self.dim {
                 return Err(Error::Corrupt(format!(
@@ -221,14 +285,14 @@ impl VectorFile {
             }
             let c = check(&buf[start..]);
             buf.extend_from_slice(&c);
-            halves.push((rowid, tag, h));
+            halves.push((rowid, tag, h, base + start));
         }
         if let Some(m) = mark {
             short(&mut buf, MARK, m);
         }
         self.write(&buf)?;
-        for (rowid, tag, h) in halves {
-            self.put(rowid, tag, &h);
+        for (rowid, tag, h, off) in halves {
+            self.put(rowid, tag, &h, off);
         }
         if let Some(m) = mark {
             self.high_water = self.high_water.max(m);
@@ -252,21 +316,50 @@ impl VectorFile {
             short(&mut buf, REMOVE, r);
         }
         self.write(&buf)?;
+        self.junk += present.len();
         for &r in &present {
             self.take(r);
         }
         Ok(present.len())
     }
 
-    /// Removes the vectors of `rowids` and rewrites the file without any trace of them: the
-    /// live records go to a new file, which is made durable and then renamed over the old one.
-    /// Unlike [`VectorFile::remove`] it also drops the bytes of every earlier, replaced or
-    /// removed record, so nothing of a deleted chunk's vector stays. A crash leaves either the
-    /// old file or the new one, never a mix. Returns how many live vectors it removed.
+    /// Removes the vectors of `rowids` and erases them from the file, together with every earlier,
+    /// replaced or removed add record, so nothing of a deleted chunk's vector stays. Returns how
+    /// many live vectors it removed.
+    ///
+    /// The records are erased in place, in two durable steps: the kind byte of each becomes
+    /// [`ERASED`], then its body is zeroed (see the module docs for why a crash between them is
+    /// harmless). When erased and dead records would be over a quarter of the file it is rewritten
+    /// instead: the live records go to a new file, which is made durable and then renamed over the
+    /// old one, so a crash leaves either the old file or the new one, never a mix.
     pub fn purge(&mut self, rowids: &[i64]) -> Result<usize> {
         let removed = rowids.iter().filter(|r| self.slots.contains_key(r)).count();
-        if removed == 0 && self.dead == 0 {
+        if removed == 0 && self.dead_adds.is_empty() {
             return Ok(0);
+        }
+        let mut targets = self.dead_adds.clone();
+        targets.extend(
+            rowids
+                .iter()
+                .filter_map(|r| self.slots.get(r))
+                .map(|&(_, slot)| self.offs[slot]),
+        );
+        targets.sort_unstable();
+        targets.dedup();
+        let junk = (self.junk + targets.len()) * self.add_len();
+        if junk * 4 <= self.end - HEADER {
+            // Step a: one byte per record. Step b: the rest of each record.
+            for &o in &targets {
+                self.write_at(o, &[ERASED])?;
+            }
+            self.file.sync_data()?;
+            self.zero_bodies(&targets)?;
+            for r in rowids {
+                self.take(*r);
+            }
+            self.dead_adds.clear();
+            self.junk += targets.len();
+            return Ok(removed);
         }
         for r in rowids {
             self.take(*r);
@@ -277,10 +370,12 @@ impl VectorFile {
         let mut buf = self.header().to_vec();
         let mut data = Vec::with_capacity(live.len() * self.dim);
         let mut owner = Vec::with_capacity(live.len());
+        let mut live_offs = Vec::with_capacity(live.len());
         let mut slots = HashMap::with_capacity(live.len());
         for (i, &(rowid, tag, slot)) in live.iter().enumerate() {
             let v = &self.data[slot * self.dim..(slot + 1) * self.dim];
             let start = buf.len();
+            live_offs.push(start);
             buf.push(ADD);
             buf.extend_from_slice(&rowid.to_le_bytes());
             buf.extend_from_slice(&tag.to_le_bytes());
@@ -312,6 +407,10 @@ impl VectorFile {
         (self.data, self.owner, self.slots) = (data, owner, slots);
         self.free.clear();
         self.dead = 0;
+        self.dead_adds.clear();
+        self.junk = 0;
+        self.end = buf.len();
+        self.offs = live_offs;
         Ok(removed)
     }
 

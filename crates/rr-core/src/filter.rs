@@ -450,7 +450,10 @@ mod tests {
             store
                 .conn()
                 .execute_batch(
-                    "DROP TABLE keyword_postings;
+                    "DROP TABLE chunk_unindex;
+                     DROP INDEX chunk_span_first;
+                     DROP INDEX chunk_span_last;
+                     DROP TABLE keyword_postings;
                      DROP TABLE chunk_retired;
                      ALTER TABLE chunk DROP COLUMN recorded_at;
                      PRAGMA user_version = 9;",

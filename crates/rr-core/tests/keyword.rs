@@ -225,7 +225,7 @@ fn namespaces_keep_their_own_statistics() {
 }
 
 #[test]
-fn delete_by_rowid_needs_no_text() {
+fn delete_rebuilds_the_indexed_text() {
     let dir = tempfile::tempdir().unwrap();
     let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
     eng.ingest(
@@ -237,8 +237,19 @@ fn delete_by_rowid_needs_no_text() {
     let c = eng.store().conn();
     let hit = keyword::search(c, "a", "quokka", 5, &Keyword::default()).unwrap();
     assert_eq!(hit.len(), 1);
-    // the text is gone before the index row is removed
+    // A plain contentless table is deleted from with the text that was indexed: if the stored
+    // text no longer gives the indexed token count, nothing is deleted and it is an error.
+    c.execute_batch("SAVEPOINT lost").unwrap();
     c.execute("DELETE FROM source_block", []).unwrap();
+    assert!(keyword::unindex_chunk(c, hit[0].0).is_err());
+    assert_eq!(
+        keyword::search(c, "a", "quokka", 5, &Keyword::default())
+            .unwrap()
+            .len(),
+        1,
+        "a failed delete leaves the index as it was"
+    );
+    c.execute_batch("ROLLBACK TO lost; RELEASE lost").unwrap();
     assert!(keyword::unindex_chunk(c, hit[0].0).unwrap());
     assert!(!keyword::unindex_chunk(c, hit[0].0).unwrap(), "idempotent");
     assert!(
@@ -597,4 +608,274 @@ fn keyword_scale_100k() {
         times[285],
         times[299]
     );
+}
+
+/// Hash of every posting (term, chunk, offset) of an FTS5 table, in order.
+fn posting_hash(c: &Connection, table: &str, vocab: &str) -> blake3::Hash {
+    c.execute_batch(&format!(
+        "DROP TABLE IF EXISTS temp.{vocab}; CREATE VIRTUAL TABLE temp.{vocab} USING fts5vocab(main, {table}, instance)"
+    ))
+    .unwrap();
+    let mut h = blake3::Hasher::new();
+    let mut st = c
+        .prepare(&format!("SELECT term, doc, \"offset\" FROM temp.{vocab}"))
+        .unwrap();
+    let mut q = st.query([]).unwrap();
+    while let Some(r) = q.next().unwrap() {
+        h.update(r.get::<_, String>(0).unwrap().as_bytes());
+        h.update(&r.get::<_, i64>(1).unwrap().to_le_bytes());
+        h.update(&r.get::<_, i64>(2).unwrap().to_le_bytes());
+    }
+    h.finalize()
+}
+
+/// Random adds, appends, rewrites and deletes of conversations and code sources, with jobs run
+/// at random points: the index stays sound (`integrity-check`) and its postings equal those of
+/// an index built fresh from the live chunks (secure-delete on a plain contentless table, #29 F).
+#[test]
+fn churn_keeps_the_index_sound_and_equal_to_a_fresh_one() {
+    for seed in 0..4u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
+        let mut rng = Lcg(seed + 1);
+        let words = corpus(60, seed + 10);
+        let mut parts: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        let ns = rr_core::id::Namespace::new("a").unwrap();
+        for step in 0..120 {
+            let id = format!("s{}", rng.next(8));
+            match rng.next(6) {
+                0 if parts.contains_key(&id) => {
+                    eng.delete("a", &id).unwrap();
+                    parts.remove(&id);
+                }
+                1 | 2 if parts.contains_key(&id) => {
+                    // append
+                    let p = parts.get_mut(&id).unwrap();
+                    p.push(words[rng.next(words.len())].clone());
+                    let d = Document {
+                        id: id.clone(),
+                        parts: p.clone(),
+                        ..Default::default()
+                    };
+                    eng.ingest("a", &[d]).unwrap();
+                }
+                3 if parts.contains_key(&id) => {
+                    // rewrite: change an early part
+                    let p = parts.get_mut(&id).unwrap();
+                    p[0] = words[rng.next(words.len())].clone();
+                    let d = Document {
+                        id: id.clone(),
+                        parts: p.clone(),
+                        ..Default::default()
+                    };
+                    eng.ingest("a", &[d]).unwrap();
+                }
+                4 if !parts.contains_key(&id) => {
+                    let body = format!("fn {}_{step}(x: u32) -> u32 {{ x + {step} }}\n", id);
+                    let mut src = rr_core::normalise::normalise(
+                        rr_core::normalise::Format::Text,
+                        &id,
+                        body.as_bytes(),
+                        Default::default(),
+                    )
+                    .unwrap()
+                    .remove(0);
+                    src.kind = rr_core::normalise::Kind::Code;
+                    eng.ingest_source(&ns, &src).unwrap();
+                    parts.insert(id, vec![body]);
+                }
+                _ if !parts.contains_key(&id) => {
+                    let p: Vec<String> = (0..1 + rng.next(4))
+                        .map(|_| words[rng.next(words.len())].clone())
+                        .collect();
+                    let d = Document {
+                        id: id.clone(),
+                        parts: p.clone(),
+                        ..Default::default()
+                    };
+                    eng.ingest("a", &[d]).unwrap();
+                    parts.insert(id, p);
+                }
+                _ => {}
+            }
+            if rng.next(3) == 0 {
+                eng.run_jobs().unwrap();
+            }
+        }
+        eng.run_jobs().unwrap();
+        let c = eng.store().conn();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM job WHERE state = 'failed'", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "seed {seed}: a job failed"
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM chunk_unindex", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        c.execute("INSERT INTO kw(kw) VALUES ('integrity-check')", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO kw_code(kw_code) VALUES ('integrity-check')",
+            [],
+        )
+        .unwrap();
+        // A fresh index of the live chunks, built the way `index_chunk` builds it.
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh
+            .execute_batch(
+                "CREATE VIRTUAL TABLE kw USING fts5(body, content = '', tokenize = \"ascii tokenchars '_'\");
+                 CREATE VIRTUAL TABLE kw_code USING fts5(body, content = '', tokenize = 'trigram');",
+            )
+            .unwrap();
+        let rows: Vec<(i64, i64, i64, i64, String)> = c
+            .prepare(
+                "SELECT c.rowid, c.source_id, c.start, c.\"end\", s.kind FROM chunk c
+                 JOIN source s ON s.id = c.source_id ORDER BY c.rowid",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let indexed: i64 = c
+            .query_row("SELECT count(*) FROM kw_doc", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(indexed as usize, rows.len(), "seed {seed}");
+        for (rowid, source, start, end, kind) in rows {
+            let t = text::read_range(c, source, start as usize, end as usize, &Dictionary::None)
+                .unwrap();
+            fresh
+                .execute(
+                    "INSERT INTO kw(rowid, body) VALUES (?1, ?2)",
+                    rusqlite::params![rowid, tokens(&t).join(" ")],
+                )
+                .unwrap();
+            if kind == "code" {
+                fresh
+                    .execute(
+                        "INSERT INTO kw_code(rowid, body) VALUES (?1, ?2)",
+                        rusqlite::params![rowid, t],
+                    )
+                    .unwrap();
+            }
+        }
+        for (table, vocab) in [("kw", "vv1"), ("kw_code", "vv2")] {
+            assert_eq!(
+                posting_hash(c, table, vocab),
+                posting_hash(&fresh, table, vocab),
+                "seed {seed}: {table} postings differ from a fresh index"
+            );
+        }
+    }
+}
+
+/// A store at schema 11 (keyword tables with `contentless_delete`, some chunks indexed, some
+/// still queued) migrates to 12: the index is rebuilt from the queue and searches answer the same
+/// once `run_jobs` has finished (#29 F).
+#[test]
+fn migration_12_rebuilds_the_index_and_keeps_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = ["w1 w2", "w3", "the w10 w20", "w5 w6 w7"];
+    let mut before = Vec::new();
+    {
+        let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
+        for (i, p) in corpus(30, 5).chunks(3).enumerate() {
+            let d = Document {
+                id: format!("d{i}"),
+                parts: p.to_vec(),
+                ..Default::default()
+            };
+            eng.ingest("a", &[d]).unwrap();
+        }
+        eng.run_jobs().unwrap();
+        for q in ask {
+            before.push(eng.keyword_search("a", q, 10).unwrap());
+        }
+        // Queued work at upgrade time: one more source, not indexed yet.
+        eng.ingest("a", &[doc("late", "late tokens here")]).unwrap();
+        let c = eng.store().conn();
+        assert!(
+            c.query_row("SELECT count(*) FROM job WHERE kind = 'index'", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap()
+                > 0
+        );
+        // Back to 11: the old keyword tables, filled the old way.
+        let rows: Vec<(i64, String)> = c
+            .prepare("SELECT rowid FROM kw_doc")
+            .unwrap()
+            .query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .map(|r| {
+                let rowid = r.unwrap();
+                let (s, a, b): (i64, i64, i64) = c
+                    .query_row(
+                        "SELECT source_id, start, \"end\" FROM chunk WHERE rowid = ?1",
+                        [rowid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                let t = text::read_range(c, s, a as usize, b as usize, &Dictionary::None).unwrap();
+                (rowid, tokens(&t).join(" "))
+            })
+            .collect();
+        c.execute_batch(
+            "DROP TABLE kw_instance; DROP TABLE kw; DROP TABLE kw_code; DROP TABLE chunk_unindex;
+             DROP INDEX chunk_span_first; DROP INDEX chunk_span_last;
+             CREATE VIRTUAL TABLE kw USING fts5(body, content = '', contentless_delete = 1, tokenize = \"ascii tokenchars '_'\");
+             CREATE VIRTUAL TABLE kw_instance USING fts5vocab(kw, instance);
+             CREATE VIRTUAL TABLE kw_code USING fts5(body, content = '', contentless_delete = 1, tokenize = 'trigram');
+             PRAGMA user_version = 11;",
+        )
+        .unwrap();
+        for (rowid, body) in rows {
+            c.execute(
+                "INSERT INTO kw(rowid, body) VALUES (?1, ?2)",
+                rusqlite::params![rowid, body],
+            )
+            .unwrap();
+        }
+    }
+    let mut eng = Engine::open(dir.path(), keyword_only()).unwrap();
+    assert_eq!(
+        eng.store().schema_version().unwrap(),
+        rr_core::store::SCHEMA_VERSION
+    );
+    eng.run_jobs().unwrap();
+    for (q, want) in ask.iter().zip(&before) {
+        // The ranked lists are the same; the scores move a little (one more document).
+        let got: Vec<_> = eng.keyword_search("a", q, 10).unwrap();
+        let ids = |v: &[(i64, f64)]| v.iter().map(|h| h.0).collect::<Vec<_>>();
+        assert_eq!(ids(&got), ids(want), "{q}");
+    }
+    assert_eq!(eng.keyword_search("a", "late tokens", 5).unwrap().len(), 1);
+    let c = eng.store().conn();
+    c.execute("INSERT INTO kw(kw) VALUES ('integrity-check')", [])
+        .unwrap();
+    let (docs, chunks): (i64, i64) = c
+        .query_row(
+            "SELECT (SELECT count(*) FROM kw_doc), (SELECT count(*) FROM chunk)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(docs, chunks);
+    // Secure-delete is on in the new tables: the setting persists.
+    let cfg: i64 = c
+        .query_row(
+            "SELECT v FROM kw_config WHERE k = 'secure-delete'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cfg, 1);
 }

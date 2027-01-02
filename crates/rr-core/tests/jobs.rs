@@ -409,3 +409,43 @@ fn killed_worker_loses_no_job() {
     // each killed batch's effects landed but were never recorded, so they ran again
     assert_eq!(reruns, 5 * 4);
 }
+
+/// The claim takes exactly the runnable jobs of its kinds, oldest first, whatever else is queued:
+/// due pending, backed-off pending, expired and live leases, dead letters, a kind nobody handles,
+/// and a job behind an older one on the same target.
+#[test]
+fn claim_takes_the_right_jobs_in_id_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("m.db")).unwrap();
+    let c = store.conn();
+    let p = policy();
+    let add = |kind: &str, target: i64, state: &str, not_before: i64, lease: i64, attempts: i64| {
+        c.execute(
+            "INSERT INTO job(kind, target_id, state, not_before, lease_until, attempts, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            rusqlite::params![kind, target, state, not_before, lease, attempts],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    };
+    let due = add("index", 1, "pending", 0, 0, 0);
+    let _backed_off = add("index", 2, "pending", T0 + 500, 0, 1);
+    let expired = add("index", 3, "running", 0, T0 - 1, 1);
+    let _live = add("index", 4, "running", 0, T0 + 5_000, 1);
+    let _failed = add("index", 5, "failed", 0, 0, 4);
+    let _other_kind = add("nohandler", 6, "pending", 0, 0, 0);
+    let behind = add("index", 1, "pending", 0, 0, 0); // same target as `due`
+    let due2 = add("index", 7, "pending", 0, 0, 0);
+    let dead = add("index", 8, "running", 0, T0 - 1, 4); // no attempts left
+    let got = jobs::claim(c, "w", &["index"], T0, &p).unwrap();
+    let ids: Vec<i64> = got.iter().map(|j| j.id).collect();
+    assert_eq!(ids, vec![due, expired, due2]);
+    assert_eq!(got[1].attempt, 2);
+    assert!(!ids.contains(&behind) && !ids.contains(&dead));
+    assert_eq!(state(c, dead).unwrap().0, "failed");
+    // A batch limit stops the walk.
+    let small = Policy { batch: 1, ..p };
+    enqueue(c, "index", 100..110);
+    let first = jobs::claim(c, "w2", &["index"], T0 + 1_000_000, &small).unwrap();
+    assert_eq!(first.len(), 1);
+}

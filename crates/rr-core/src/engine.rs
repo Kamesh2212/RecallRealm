@@ -330,7 +330,7 @@ impl Engine {
         };
         // A crash between a deletion's commit and the vector removal leaves work behind.
         if !delete::pending(engine.store.conn())?.is_empty() {
-            engine.finish_removals()?;
+            engine.finish_removals(None)?;
         }
         Ok(engine)
     }
@@ -1527,20 +1527,19 @@ impl Engine {
 
     /// Deletes a source and everything derived from it: every version, its text, spans, chunks,
     /// redactions, keyword-index entries and vectors (`store::delete`). Returns whether the
-    /// source existed. The vector files are rewritten without the deleted vectors, with or without
+    /// source existed. The deleted vectors are erased from the vector files, with or without
     /// a configured embedder.
     pub fn delete(&mut self, namespace: &str, source: &str) -> Result<bool> {
         Namespace::new(namespace)?;
         let d = delete::delete_source(self.store.conn(), namespace, source)?;
         if d.found || !d.chunks.is_empty() {
-            self.finish_removals()?;
+            self.finish_removals(Some(&d.removed))?;
         }
         Ok(d.found)
     }
 
-    /// Purges the vectors of deleted chunks from every vector file (rewriting them without any
-    /// trace of the chunks), then scrubs the database files.
-    fn finish_removals(&self) -> Result<()> {
+    /// Purges the vectors of deleted chunks from every vector file (erasing them), then scrubs the database files.
+    fn finish_removals(&self, removed: Option<&keyword::Removed>) -> Result<()> {
         let conn = self.store.conn();
         let pending = delete::pending(conn)?;
         if !pending.is_empty() {
@@ -1560,9 +1559,14 @@ impl Engine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .release_postings();
             postings::remove(conn, &self.dir)?;
-            delete::clear_pending(conn, &pending)?;
         }
-        delete::scrub(conn)
+        // Scrub before the removal is recorded as done: a crash in between is finished at open.
+        delete::scrub(conn, removed)?;
+        if !pending.is_empty() {
+            delete::clear_pending(conn, &pending)?;
+            delete::checkpoint(conn)?;
+        }
+        Ok(())
     }
 
     /// Closes the engine and releases the store lock. Dropping it does the same.

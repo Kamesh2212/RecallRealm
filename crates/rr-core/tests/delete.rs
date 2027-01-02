@@ -656,3 +656,516 @@ fn a_delete_drops_the_postings_file_and_a_crash_before_that_is_finished_on_open(
         assert_consistent(&eng);
     });
 }
+
+/// Words that share a 12-byte prefix: the keyword index keeps the shortest prefix that tells a
+/// leaf's first word from the last of the leaf before it, so a deleted run of such words can leave
+/// a 13-byte separator that FTS5 `secure-delete` does not zero. `scrub` must catch it (#29 F).
+#[test]
+fn a_separator_of_a_deleted_word_run_does_not_survive() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = config(false, models.path());
+    c.chunking.max_chars = 600;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let make = |range: std::ops::Range<usize>| -> (String, Vec<String>) {
+        let ws: Vec<String> = range.map(|i| format!("qzjxkwvbhmpt{i:05}")).collect();
+        (ws.join(" "), ws)
+    };
+    let (keep_text, keep_words) = make(0..6000);
+    let (gone_text, gone_words) = make(6000..6400);
+    let doc = |id: &str, t: String| Document {
+        id: id.into(),
+        text: t.clone(),
+        parts: vec![t],
+        ..Default::default()
+    };
+    eng.ingest(
+        "personal",
+        &[doc("keep", keep_text), doc("gone", gone_text)],
+    )
+    .unwrap();
+    eng.run_jobs_with(&Fake).unwrap();
+    // The shared prefix is in the kept words too: scan for the windows only deleted words have.
+    let kept = windows(&keep_words);
+    let wins: BTreeSet<Vec<u8>> = windows(&gone_words).difference(&kept).cloned().collect();
+    assert!(!wins.is_empty());
+    assert!(!leaks(dir.path(), &wins).is_empty(), "scan finds nothing");
+    assert!(eng.delete("personal", "gone").unwrap());
+    assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
+    let c = eng.store().conn();
+    c.execute("INSERT INTO kw(kw) VALUES ('integrity-check')", [])
+        .unwrap();
+}
+
+// ---- review round 1: separators after the first optimize, kw_code, queued unindex jobs ----
+
+fn ascii_doc(id: &str, ws: &[String]) -> Document {
+    let t = ws.join(" ");
+    Document {
+        id: id.into(),
+        text: t.clone(),
+        parts: vec![t],
+        ..Default::default()
+    }
+}
+
+fn run_words(range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|i| format!("qzjxkwvbhmpt{i:05}")).collect()
+}
+
+/// Windows only the deleted words have (the shared prefix is in the kept words too).
+fn only_in(gone: &[String], kept: &[String]) -> BTreeSet<Vec<u8>> {
+    windows(gone).difference(&windows(kept)).cloned().collect()
+}
+
+/// Several deletes in a row, each leaving separators behind, on an index that has already been
+/// optimised: no 8-byte window of any deleted word may stay after any of them. (`optimize` does
+/// nothing on an index of one segment, so a scrub that relies on it leaks from the second delete on.)
+#[test]
+fn separators_are_repaired_on_every_delete_not_only_the_first() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = config(false, models.path());
+    c.chunking.max_chars = 600;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let keep = run_words(0..6000);
+    let groups: Vec<Vec<String>> = (0..6)
+        .map(|g| run_words(6000 + g * 300..6000 + (g + 1) * 300))
+        .collect();
+    let mut docs = vec![ascii_doc("keep", &keep)];
+    for (g, ws) in groups.iter().enumerate() {
+        docs.push(ascii_doc(&format!("gone{g}"), ws));
+    }
+    eng.ingest("personal", &docs).unwrap();
+    eng.run_jobs_with(&Fake).unwrap();
+    // Delete in an order that leaves neighbours live: middle groups first, the last group last.
+    let mut alive = vec![true; groups.len()];
+    for g in [2usize, 0, 4, 1, 3, 5] {
+        // Windows that no live document has.
+        let mut live = keep.clone();
+        for (h, ws) in groups.iter().enumerate() {
+            if h != g && alive[h] {
+                live.extend(ws.iter().cloned());
+            }
+        }
+        alive[g] = false;
+        let wins = only_in(&groups[g], &live);
+        assert!(
+            !leaks(dir.path(), &wins).is_empty(),
+            "group {g}: the scan finds nothing to start with"
+        );
+        assert!(eng.delete("personal", &format!("gone{g}")).unwrap());
+        assert_eq!(
+            leaks(dir.path(), &wins),
+            Vec::<String>::new(),
+            "group {g} left a trace"
+        );
+        eng.store()
+            .conn()
+            .execute("INSERT INTO kw(kw) VALUES ('integrity-check')", [])
+            .unwrap();
+    }
+    // What is left still answers.
+    assert!(!keyword_rowids(&eng, &keep[100]).is_empty());
+}
+
+/// A store with a multi-leaf `kw_idx`: 6,000 live words `qzjxkwvbhmptNNNNN`.
+fn planted_store() -> (tempfile::TempDir, tempfile::TempDir, Engine, Vec<String>) {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = config(false, models.path());
+    c.chunking.max_chars = 600;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let keep = run_words(0..6000);
+    eng.ingest("personal", &[ascii_doc("keep", &keep)]).unwrap();
+    eng.run_jobs_with(&Fake).unwrap();
+    (dir, models, eng, keep)
+}
+
+/// Adjacent rows `(segid, term, next term)` of `kw_idx`, terms with their leading `0`.
+fn idx_pairs(conn: &Connection) -> Vec<(i64, Vec<u8>, Vec<u8>)> {
+    let rows: Vec<(i64, Vec<u8>)> = conn
+        .prepare("SELECT segid, CAST(term AS BLOB) FROM kw_idx ORDER BY segid, term")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    rows.windows(2)
+        .filter(|w| w[0].0 == w[1].0)
+        .map(|w| (w[0].0, w[0].1.clone(), w[1].1.clone()))
+        .collect()
+}
+
+fn idx_has(conn: &Connection, piece: &[u8]) -> bool {
+    conn.prepare("SELECT CAST(term AS BLOB) FROM kw_idx")
+        .unwrap()
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .any(|t| t.unwrap().windows(piece.len()).any(|w| w == piece))
+}
+
+fn live_term(conn: &Connection, sql: &str, key: &[u8]) -> Option<Vec<u8>> {
+    conn.query_row(
+        &format!("SELECT CAST(term AS BLOB) FROM kw_instance WHERE {sql} LIMIT 1"),
+        [key],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+fn set_term(conn: &Connection, seg: i64, old: &[u8], new: &[u8]) {
+    let n = conn
+        .execute(
+            "UPDATE kw_idx SET term = ?3 WHERE segid = ?1 AND term = ?2",
+            rusqlite::params![seg, old, new],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+fn removed_word(w: &[u8]) -> rr_core::keyword::Removed {
+    rr_core::keyword::Removed {
+        words: vec![w.to_vec()],
+        grams: Vec::new(),
+    }
+}
+
+fn assert_sound_and_same(eng: &Engine, keep: &[String]) {
+    let conn = eng.store().conn();
+    conn.execute("INSERT INTO kw(kw) VALUES ('integrity-check')", [])
+        .unwrap();
+    for w in [&keep[0], &keep[2999], &keep[5999]] {
+        assert_eq!(keyword_rowids(eng, w).len(), 1, "{w}");
+    }
+}
+
+/// A separator past every live term has no live successor to move to: the table is rewritten.
+/// (Built by hand: a real delete usually frees whole leaves instead.)
+#[test]
+fn a_separator_with_no_live_successor_forces_a_rewrite() {
+    let (_dir, _models, eng, keep) = planted_store();
+    let conn = eng.store().conn();
+    let (seg, last, _) = idx_pairs(conn).pop().unwrap();
+    let planted = b"0zzzzzzzzzzzz".to_vec();
+    assert!(planted > last);
+    set_term(conn, seg, &last, &planted);
+    assert!(idx_has(conn, b"zzzzzzzzzzzz"));
+    let did = delete::scrub(conn, Some(&removed_word(b"zzzzzzzzzzzz00001"))).unwrap();
+    assert_eq!(
+        did,
+        delete::Scrubbed {
+            repaired: 0,
+            rewritten: 1
+        }
+    );
+    assert!(
+        !idx_has(conn, b"zzzzzzzzzzzz"),
+        "the planted separator stayed"
+    );
+    assert_sound_and_same(&eng, &keep);
+}
+
+/// The first live term after a separator is at or past the next separator: moving it there would
+/// break the order, so the table is rewritten.
+#[test]
+fn a_separator_whose_successor_crosses_the_next_one_forces_a_rewrite() {
+    let (_dir, _models, eng, keep) = planted_store();
+    let conn = eng.store().conn();
+    let mut done = false;
+    for (seg, prev, next) in idx_pairs(conn) {
+        if prev.len() < 2 {
+            continue; // the first row of a segment has no term
+        }
+        let next_piece = &next[1..];
+        // The largest live term below `next`, and a piece just above it (no live term starts
+        // with it, and the first live term at or after it is `next`'s or later).
+        let below: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT CAST(term AS BLOB) FROM kw_instance WHERE term < CAST(?1 AS TEXT) ORDER BY term DESC LIMIT 1",
+                [next_piece],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(below) = below else { continue };
+        let mut piece = below.clone();
+        piece.push(b'a');
+        let planted: Vec<u8> = std::iter::once(b'0').chain(piece.iter().copied()).collect();
+        if planted <= prev || planted >= next || piece.len() < 8 {
+            continue;
+        }
+        if live_term(conn, "term >= CAST(?1 AS TEXT) ORDER BY term", &piece)
+            .is_none_or(|n| !(n.as_slice() >= next_piece))
+        {
+            continue;
+        }
+        set_term(conn, seg, &prev, &planted);
+        let mut word = piece.clone();
+        word.push(b'x');
+        let did = delete::scrub(conn, Some(&removed_word(&word))).unwrap();
+        assert_eq!(
+            did,
+            delete::Scrubbed {
+                repaired: 0,
+                rewritten: 1
+            }
+        );
+        assert!(!idx_has(conn, &piece), "the planted separator stayed");
+        done = true;
+        break;
+    }
+    assert!(done, "no pair of leaves to build the case on");
+    assert_sound_and_same(&eng, &keep);
+}
+
+/// The ordinary case: the first live term after the separator is still below the next separator,
+/// so it moves in place and nothing is rewritten. The state is valid, as after a real delete of a
+/// leaf's first word: the separator of a leaf `cur` is replaced by the previous leaf's last term
+/// plus a letter (above every live term before it, below the leaf's first term `f`), so the first
+/// live term after it is `f` itself.
+#[test]
+fn a_separator_with_a_live_successor_is_moved_in_place() {
+    let (_dir, _models, eng, keep) = planted_store();
+    let conn = eng.store().conn();
+    let rows: Vec<(i64, Vec<u8>)> = conn
+        .prepare("SELECT segid, CAST(term AS BLOB) FROM kw_idx ORDER BY segid, term")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut done = false;
+    for w in rows.windows(3) {
+        let ((s0, prev), (s1, cur), (s2, next)) = (&w[0], &w[1], &w[2]);
+        if s0 != s1 || s1 != s2 || prev.len() < 2 || cur.len() < 2 {
+            continue;
+        }
+        let Some(last_before) = live_term(
+            conn,
+            "term < CAST(?1 AS TEXT) ORDER BY term DESC",
+            &cur[1..],
+        ) else {
+            continue;
+        };
+        let mut piece = last_before.clone();
+        piece.push(b'a');
+        let planted: Vec<u8> = std::iter::once(b'0').chain(piece.iter().copied()).collect();
+        let Some(f) = live_term(conn, "term >= CAST(?1 AS TEXT) ORDER BY term", &piece) else {
+            continue;
+        };
+        let new: Vec<u8> = std::iter::once(b'0').chain(f.iter().copied()).collect();
+        if planted <= *prev
+            || planted >= *cur
+            || piece.len() < 8
+            || new >= *next
+            || !f.starts_with(&cur[1..])
+        {
+            continue;
+        }
+        set_term(conn, *s1, cur, &planted);
+        let mut word = piece.clone();
+        word.push(b'x');
+        let did = delete::scrub(conn, Some(&removed_word(&word))).unwrap();
+        assert_eq!(
+            did,
+            delete::Scrubbed {
+                repaired: 1,
+                rewritten: 0
+            }
+        );
+        assert!(!idx_has(conn, &piece), "the planted separator stayed");
+        done = true;
+        break;
+    }
+    assert!(done, "no leaf to build the case on");
+    assert_sound_and_same(&eng, &keep);
+}
+
+/// Whether any window occurs in any store file: one hash set of each file's 8-byte windows, so a
+/// big set of windows is not scanned once per window.
+fn any_window(dir: &Path, wins: &BTreeSet<Vec<u8>>) -> bool {
+    store_files(dir).iter().any(|f| {
+        let bytes = std::fs::read(f).unwrap();
+        let all: std::collections::HashSet<&[u8]> = bytes.windows(8).collect();
+        wins.iter().any(|w| all.contains(&w[..]))
+    })
+}
+
+/// `kw_code` holds trigrams of raw text: a deleted code source in CJK leaves 9-byte separators.
+#[test]
+fn a_deleted_cjk_code_source_leaves_no_separator_in_kw_code() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = config(false, models.path());
+    c.chunking.max_chars = 600;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    // 40 characters. The kept text never has a trigram that ends in the upper 20; the deleted text
+    // does, so its trigrams are unique to it and sit among kept trigrams that share their first two
+    // characters: the separators FTS5 keeps between leaves are then 8 to 9 bytes of a deleted term.
+    let mut x = 0x2545F4914F6CDD1Du64;
+    let mut cjk = |n: usize, restrict: bool| -> String {
+        let mut v: Vec<u32> = Vec::new();
+        for _ in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let mut c = (x % 40) as u32;
+            if restrict && v.len() >= 2 && c >= 20 {
+                c -= 20;
+            }
+            v.push(c);
+        }
+        v.into_iter()
+            .map(|c| char::from_u32(0x4e00 + c).unwrap())
+            .collect()
+    };
+    let (keep, gone) = (cjk(30_000, true), cjk(15_000, false));
+    let ns = rr_core::id::Namespace::new("personal").unwrap();
+    for (id, t) in [("keep.rs", &keep), ("gone.rs", &gone)] {
+        let mut src = rr_core::normalise::normalise(
+            rr_core::normalise::Format::Text,
+            id,
+            t.as_bytes(),
+            Default::default(),
+        )
+        .unwrap()
+        .remove(0);
+        src.kind = rr_core::normalise::Kind::Code;
+        eng.ingest_source(&ns, &src).unwrap();
+    }
+    eng.run_jobs_with(&Fake).unwrap();
+    let keep_w: Vec<String> = vec![keep.clone()];
+    let wins: BTreeSet<Vec<u8>> = windows(std::slice::from_ref(&gone))
+        .difference(&windows(&keep_w))
+        .cloned()
+        .collect();
+    assert!(any_window(dir.path(), &wins), "scan finds nothing");
+    assert!(eng.delete("personal", "gone.rs").unwrap());
+    assert!(
+        !any_window(dir.path(), &wins),
+        "a window of the deleted code is left"
+    );
+    eng.store()
+        .conn()
+        .execute(
+            "INSERT INTO kw_code(kw_code) VALUES ('integrity-check')",
+            [],
+        )
+        .unwrap();
+}
+
+/// A crash after the deletion's transaction and before the scrub leaves `pending_vector_removal`
+/// set, so the next open finishes both, separators included.
+#[test]
+fn a_crash_before_the_scrub_is_finished_on_open_separators_included() {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = config(false, models.path());
+    c.chunking.max_chars = 600;
+    let keep = run_words(0..6000);
+    let gone = run_words(6000..6400);
+    {
+        let mut eng = Engine::open(dir.path(), c.clone()).unwrap();
+        eng.ingest(
+            "personal",
+            &[ascii_doc("keep", &keep), ascii_doc("gone", &gone)],
+        )
+        .unwrap();
+        eng.run_jobs_with(&Fake).unwrap();
+    }
+    let wins = only_in(&gone, &keep);
+    {
+        let store = Store::open(dir.path().join("memory.db")).unwrap();
+        let d = delete::delete_source(store.conn(), "personal", "gone").unwrap();
+        assert!(d.found);
+        assert!(!delete::pending(store.conn()).unwrap().is_empty());
+    }
+    assert!(
+        !leaks(dir.path(), &wins).is_empty(),
+        "crash state has no trace"
+    );
+    let eng = Engine::open(dir.path(), c).unwrap();
+    assert!(delete::pending(eng.store().conn()).unwrap().is_empty());
+    assert_eq!(leaks(dir.path(), &wins), Vec::<String>::new());
+    drop(eng);
+}
+
+/// A store at schema 11 whose replaced chunk still has its `unindex` job queued: migrating must
+/// keep the job, because it also removes the chunk's vector.
+fn store_at_11_with_a_queued_unindex(
+    copy: bool,
+) -> (tempfile::TempDir, tempfile::TempDir, i64, BTreeSet<Vec<u8>>) {
+    let (dir, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = config(copy, models.path());
+    c.chunking.max_chars = 250;
+    let mut eng = Engine::open(dir.path(), c).unwrap();
+    let (small, _) = convo("live", "live", 2);
+    eng.ingest("personal", &[small]).unwrap();
+    eng.run_jobs_with(&Fake).unwrap();
+    let old = victim_chunks(&eng, "live");
+    let wins = vector_windows(&eng, &old);
+    let (big, _) = convo("live", "live", 9);
+    eng.ingest("personal", &[big]).unwrap(); // replaces the tail chunk: an `unindex` job is queued
+    let conn = eng.store().conn();
+    assert!(count(conn, "SELECT count(*) FROM job WHERE kind = 'unindex'") > 0);
+    let gone: i64 = conn
+        .query_row(
+            "SELECT target_id FROM job WHERE kind = 'unindex' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // Back to schema 11.
+    conn.execute_batch(
+        "DROP TABLE kw_instance; DROP TABLE kw; DROP TABLE kw_code; DROP TABLE chunk_unindex;
+         DROP INDEX chunk_span_first; DROP INDEX chunk_span_last;
+         CREATE VIRTUAL TABLE kw USING fts5(body, content = '', contentless_delete = 1, tokenize = \"ascii tokenchars '_'\");
+         CREATE VIRTUAL TABLE kw_instance USING fts5vocab(kw, instance);
+         CREATE VIRTUAL TABLE kw_code USING fts5(body, content = '', contentless_delete = 1, tokenize = 'trigram');
+         PRAGMA user_version = 11;",
+    )
+    .unwrap();
+    drop(eng);
+    (dir, models, gone, wins)
+}
+
+#[test]
+fn migration_keeps_queued_unindex_jobs_and_run_jobs_removes_the_vector() {
+    both(|copy| {
+        let (dir, models, gone, wins) = store_at_11_with_a_queued_unindex(copy);
+        let mut c = config(copy, models.path());
+        c.chunking.max_chars = 250;
+        let mut eng = Engine::open(dir.path(), c).unwrap();
+        assert!(
+            count(
+                eng.store().conn(),
+                "SELECT count(*) FROM job WHERE kind = 'unindex'"
+            ) > 0
+        );
+        eng.run_jobs_with(&Fake).unwrap();
+        assert!(
+            !eng.vectors().unwrap().file().contains(gone),
+            "the replaced chunk's vector stayed"
+        );
+        assert_consistent(&eng);
+        let _ = wins;
+    });
+}
+
+#[test]
+fn deleting_after_migration_finds_the_vector_of_a_replaced_chunk() {
+    both(|copy| {
+        let (dir, models, gone, wins) = store_at_11_with_a_queued_unindex(copy);
+        let mut c = config(copy, models.path());
+        c.chunking.max_chars = 250;
+        let mut eng = Engine::open(dir.path(), c).unwrap();
+        assert!(eng.vectors().unwrap().file().contains(gone));
+        assert!(eng.delete("personal", "live").unwrap());
+        // Every file but the migration's backup, which keeps the old store by design (ADR-0012).
+        for f in store_files(dir.path()) {
+            if f.to_string_lossy().contains(".bak") {
+                continue;
+            }
+            let b = std::fs::read(&f).unwrap();
+            assert!(
+                !wins.iter().any(|w| b.windows(16).any(|x| x == &w[..])),
+                "vector bytes remain in {f:?}"
+            );
+        }
+    });
+}
