@@ -6,6 +6,8 @@
 //!   build     build the store through the vector cache <work>/embed.cache
 //!             (--synthetic-misses: never embed, a miss gets a noisy copy of a cached vector)
 //!   postings  one run_jobs on the store (builds the keyword postings file)
+//!   delete    on a copy of the store: open (migrates an old one), N deletes (--deletes, 30), the
+//!             largest source, searches right after the first delete, then run_jobs (#29 F)
 //!   measure   searches in fresh processes (--runs, --queries, --variants a,b, --rerank),
 //!             then rebuild, delete and ingest on a copy of the store
 //!             (--pause-ms N: sleep before each timed search, outside the timing)
@@ -581,6 +583,82 @@ pub fn writes(store: &Path, scratch: &Path, corpus: &Path, config: Config) -> Re
     }))
 }
 
+/// Deletes on a copy of the store in `scratch`: the open (which migrates a store of an older
+/// schema), `n` sources of `ns-0` one after the other, then the largest source of the corpus,
+/// with searches right after the first delete and before any job has run, and the time of the
+/// `run_jobs` that follows.
+pub fn deletes(
+    store: &Path,
+    scratch: &Path,
+    corpus: &Path,
+    config: Config,
+    n: usize,
+) -> Result<Value> {
+    let start = Instant::now();
+    copy_dir(store, scratch)?;
+    let copy_s = start.elapsed().as_secs_f64();
+    let mut victims = Vec::new();
+    let mut largest = (0usize, String::new(), String::new());
+    for line in lines(&corpus.join("sources.jsonl"))? {
+        let (ns, doc) = document(&line?)?;
+        let size = doc.text.len() + doc.parts.iter().map(String::len).sum::<usize>();
+        if size > largest.0 {
+            largest = (size, ns.clone(), doc.id.clone());
+        }
+        if ns == "ns-0" && victims.len() < n {
+            victims.push((ns, doc.id));
+        }
+    }
+    let start = Instant::now();
+    let mut eng = Engine::open(scratch, config)?;
+    let open_s = start.elapsed().as_secs_f64();
+    let schema = eng.store().schema_version()?;
+    // Jobs queued by a migration (0012 re-indexes the keyword tables), before any delete.
+    let start = Instant::now();
+    eng.run_jobs()?;
+    let jobs_after_open_s = start.elapsed().as_secs_f64();
+    let queries = queries(corpus, 30)?;
+    let opts = SearchOptions {
+        profile: Some(Profile::Fast),
+        ..Default::default()
+    };
+    let mut delete_ms = Vec::new();
+    let mut after_search_ms = Vec::new();
+    for (i, (ns, id)) in victims.iter().enumerate() {
+        let start = Instant::now();
+        eng.delete(ns, id)?;
+        delete_ms.push(start.elapsed().as_secs_f64() * 1e3);
+        if i == 0 {
+            for (own, text) in &queries {
+                let start = Instant::now();
+                eng.search_traced(own, text, K, "", &opts)?;
+                after_search_ms.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+    }
+    let start = Instant::now();
+    eng.delete(&largest.1, &largest.2)?;
+    let largest_ms = start.elapsed().as_secs_f64() * 1e3;
+    let start = Instant::now();
+    eng.run_jobs()?;
+    let run_jobs_s = start.elapsed().as_secs_f64();
+    eng.close();
+    std::fs::remove_dir_all(scratch)?;
+    Ok(json!({
+        "copy_s": copy_s,
+        "open_s": open_s,
+        "schema": schema,
+        "run_jobs_after_open_s": jobs_after_open_s,
+        "deletes": delete_ms.len(),
+        "delete_ms": spread(delete_ms.clone()),
+        "delete_ms_all": delete_ms,
+        "largest_source_bytes": largest.0,
+        "delete_largest_ms": largest_ms,
+        "search_after_first_delete_ms": spread(after_search_ms),
+        "run_jobs_after_s": run_jobs_s,
+    }))
+}
+
 // --------------------------------------------------------------------------- command line
 
 struct Args {
@@ -745,6 +823,13 @@ fn main() -> Result<()> {
                 "peak_rss_mb": peak_rss_mb(),
             })
         }
+        "delete" => deletes(
+            &store,
+            &work.join("delete"),
+            &corpus,
+            config(),
+            args.number("deletes", 30),
+        )?,
         "search" => search_run(
             &store,
             &corpus,

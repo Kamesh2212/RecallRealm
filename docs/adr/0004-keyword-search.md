@@ -10,8 +10,8 @@ The first draft chose FTS5 *external content*. Review found two problems with it
 - The external-content view would have to decompress source blocks inside SQL on every reindex.
 
 ## Decision
-- Use **contentless FTS5 with `contentless_delete=1`** (SQLite 3.43 or later, bundled). The index stores only tokens and positions, keyed by chunk rowid. Text is stored once, in the source blocks.
-- Rows are inserted by the indexing job and deleted by rowid, with no need for the original text.
+- Use **contentless FTS5** (SQLite 3.43 or later, bundled). The index stores only tokens and positions, keyed by chunk rowid. Text is stored once, in the source blocks.
+- Rows are inserted by the indexing job. Since migration 0012 (#29 F) the tables are plain contentless with FTS5 `secure-delete`, not `contentless_delete=1`; a row is deleted with the exact body that was indexed, which the engine rebuilds from the stored text (see Notes).
 - Tokeniser: `unicode61` with `remove_diacritics`, plus a trigram index only for code and identifier-heavy sources.
 - Stop words are per language and optional.
 - Snippets and highlights come from the source text, not from FTS5.
@@ -36,3 +36,11 @@ At 1M chunks the FTS5 read cost p95 150 to 365 ms: the engine stepped one `kw_in
 - **Delete.** `Engine::delete` removes the file, its temp file and its mark (as for the `.rri`); searches use FTS5 until the next `run_jobs` rebuilds it. A crash before that is finished by the removal pass at open. A purge-by-rewrite was tried first: it cost +4.6 s per delete at 100k and +64 s at 1M, for no benefit over a rebuild.
 - **Why not Tantivy** (the fallback named above): its deletes are tombstones until a merge (against "deletion removes every trace"), its quantised lengths break bit-identical BM25, and it is a large dependency.
 - Numbers: FINDINGS "Scale", "Keyword postings file (#29 part B2)". Possible saving for #30 (not tried): the file only needs per-chunk term counts, so a counts-only FTS5 (`detail=column`) would shrink the store, but the fallback and the rebuild read `kw_instance`, which needs positions.
+
+## Notes: fast delete (#29 part F)
+- **Why.** `contentless_delete=1` only tombstones a row, so every delete ran `optimize` (a rewrite of the whole index: 0.6 s at 100k, 8.5 s at 1M) to erase the words. Migration 0012 recreates `kw` and `kw_code` as plain contentless tables and sets `INSERT INTO kw(kw, rank) VALUES ('secure-delete', 1)` (persistent): a delete zeroes the postings it removes in place, in 94-123 ms for 15 chunks at 943k chunks.
+- **Delete needs the indexed text.** `keyword::unindex_chunk` rebuilds the body from the chunk's stored text with the same code as `index_chunk` (`indexed_text`), and fails without deleting if the token count differs from `kw_doc.len` (wrong tokens would corrupt the index). `kw_code` is given the raw text, for code sources.
+- **Replaced chunks.** An append deletes the `chunk` row before its `unindex` job runs, so the same transaction stores `(chunk, source_id, start, end)` in `chunk_unindex`; the job reads the range from there and removes the row. An append only extends the text, so the old range reads the same bytes (`churn_keeps_the_index_sound_and_equal_to_a_fresh_one`).
+- **Separators.** The FTS5 b-tree index `kw_idx` keeps the shortest prefix that tells a leaf's first term from the last of the leaf before it, and secure-delete leaves it. `delete::scrub` looks up the 8-byte-or-longer prefixes of the deleted words there; if one is present and no live word starts with it, it runs `optimize` for that delete. 8 bytes is the window the leak tests scan for. After a crash the words are unknown, so the recovery pass always runs `optimize`.
+- **Reliance on the bundled SQLite.** Integrity and postings equal to a fresh index were checked with the engine's SQLite 3.53.2; Python's 3.43.1 reported corruption in one run of the same kind. Keep the tests.
+- **Migration.** Empties `kw_doc` / `kw_stat`, drops the queued `index` and `unindex` jobs, queues an `index` job for every chunk that was indexed or waiting, and clears `keyword_postings` so the postings file is stale. Search is incomplete until `run_jobs` has finished.
